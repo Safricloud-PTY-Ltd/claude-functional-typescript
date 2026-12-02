@@ -424,8 +424,11 @@ function main(argv) {
   }
   // Resolved once: a target given as a link (a deployment's `current`) may move mid-run, and
   // the checks, the copy, `git init` and every pnpm step must all act on the directory it
-  // named at the start. Messages keep the spelling that was asked for.
-  const target = fs.realpathSync.native(requested);
+  // named at the start. Messages keep the spelling that was asked for. The JS realpath, not
+  // .native: .native turns a mapped drive into its UNC path, and cmd (which runs pnpm's
+  // scripts) refuses a UNC working directory and runs in C:\Windows instead. Both resolve
+  // links; the containment check compares .native forms on both sides.
+  const target = fs.realpathSync(requested);
   const git = options.install ? gitState(target) : { init: false };
   if (git.error !== undefined) {
     process.stderr.write(`bootstrap: ${git.error}\n`);

@@ -338,8 +338,9 @@ const runFull = (t, dir, args, extraEnv = {}) => {
     [pathKey]: `${fakes}${path.delimiter}${process.env[pathKey]}`,
     GIT_CEILING_DIRECTORIES: path.dirname(fs.realpathSync.native(dir)),
     PUBLISH_LOG: log,
-    // Writes land on the canonical path, so the recorder watches that spelling.
-    PUBLISH_TARGET: fs.realpathSync.native(dir),
+    // Writes land on the path main resolves (the JS realpath, which keeps a drive letter and
+    // an 8.3 short name), so the recorder watches that spelling.
+    PUBLISH_TARGET: fs.realpathSync(dir),
     ...extraEnv,
   };
   const run = spawnSync(process.execPath, ['--require', recorder, SCRIPT, ...args], { env, encoding: 'utf8' });
