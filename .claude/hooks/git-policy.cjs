@@ -317,9 +317,18 @@ function checkWorker(input, command) {
   return rest;
 }
 
-// Only the git manager requests a review round. Naming the script to git (add, commit, diff)
-// or to `bash -n` runs nothing, so an architect whose territory holds it can stage it and
-// check its syntax; any other mention of it is refused.
+// Commands that may name request-review.sh because they only read it: none of them runs a file
+// it is handed (rg's --pre, sed's e and awk's system() do, so they aren't here). git and gh
+// keep their own rules further down; node only runs tests or checks syntax.
+const READS_SCRIPT = new Set(['git', 'gh', 'grep', 'cat', 'head', 'tail', 'wc', 'ls', 'diff', 'shellcheck']);
+const readsScript = (words) => READS_SCRIPT.has(isTool(words[0]) ? (isGit(words[0]) ? 'git' : 'gh') : words[0])
+  || (words[0] === 'node' && ['--test', '--check'].includes(words[1]))
+  || (/^(ba)?sh$/.test(words[0]) && words[1] === '-n');
+
+// Only the git manager requests a review round. A segment that names the script passes only
+// when its command reads it (READS_SCRIPT, `node --test`, `bash -n`), so the architect whose
+// territory holds it can stage, grep, test and syntax-check it; anything else that names it,
+// an environment prefix included, is refused.
 function checkReviewRequest(command) {
   if (!/request-review\.sh/.test(command)) return;
   const why = 'requesting a review round posts to GitHub, so it is the git manager\'s job. Ask the orchestrator in a report.';
@@ -329,10 +338,7 @@ function checkReviewRequest(command) {
   tokens.forEach((t) => { if (t.op && t.op !== 'dup' && t.op !== 'redirect') segments.push([]); else if (!t.op) segments[segments.length - 1].push(t); });
   for (const seg of segments) {
     const words = seg.map((t) => t.word);
-    if (!words.some((w) => /request-review\.sh/.test(w))) continue;
-    if (isGit(words[0])) continue;   // its own rules refuse -c, -O and the like further down
-    if (/^(ba)?sh$/.test(words[0]) && words.length === 3 && words[1] === '-n') continue;
-    refuse(why);
+    if (words.some((w) => /request-review\.sh/.test(w)) && !readsScript(words)) refuse(why);
   }
 }
 
@@ -398,6 +404,9 @@ function decide(input) {
   for (const inv of found) {
     if (inv.tool === 'gh') {
       if (manager) continue;
+      // GH_HOST, GH_ENTERPRISE_TOKEN, GH_DEBUG and the like change where gh goes and what it
+      // prints, round the shapes gh-policy checks (it refuses --hostname for that reason).
+      if (inv.assigned) refuse(`\`gh\` with environment variables set in front of it: run it plainly. ${allowedHere}`);
       const why = ghRefusal(inv.words);
       if (why) refuse(`${why} ${allowedHere}`);
       continue;

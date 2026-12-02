@@ -82,7 +82,7 @@ case "$rel" in
   # Ahead of the *.test.ts arm: in the normal mode vitest finds no test file here and exits 1.
   *.slow.test.ts|*.slow.test.tsx|*.perf.test.ts|*.perf.test.tsx) ;;
   *.test.ts|*.test-d.ts|*.test.tsx|*.test-d.tsx) tests=(run "$rel") ;;
-  */index.ts|*/types.ts) ;;
+  */index.ts|*/index.tsx|*/types.ts) ;;
   *) base="${rel%.*}"
      for t in "$base.test.ts" "$base.test-d.ts" "$base.test.tsx" "$base.test-d.tsx"; do [[ -f "$t" ]] && tests+=("$t"); done
      (( ${#tests[@]} )) && tests=(run "${tests[@]}") ;;

@@ -96,6 +96,15 @@ test('the typecheck runs with --pretty false, so its output has the same shape w
   assert.deepEqual(edit('a.ts', 'implementor').tscArgs, ['--noEmit --pretty false']);
 });
 
+test('an edited barrel or types.ts runs no tests, index.tsx included', (t) => {
+  const edit = setup(t, ['index.ts', 'index.test.ts', 'index.tsx', 'index.test.tsx', 'types.ts', 'types.test.ts']);
+  for (const file of ['index.ts', 'index.tsx', 'types.ts']) {
+    const r = edit(file, 'architect');
+    assert.equal(r.status, 0, `${file}: ${r.stderr}`);
+    assert.deepEqual(r.runs, [], file);
+  }
+});
+
 test('an edited contract runs its normal test, never its slow or perf sibling', (t) => {
   const edit = setup(t, FILES);
   const r = edit('probe.ts', 'implementor');

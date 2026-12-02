@@ -158,7 +158,7 @@ function apiRefusal(args) {
     if ((name === '-H' || name === '--header') && !/^(accept|x-github-api-version)\s*:/i.test(value)) return `\`gh api\` header ${value}: only Accept and X-GitHub-Api-Version.`;
   }
   if (endpoint === null) return '`gh api` needs an endpoint.';
-  if (endpoint.replace(/^\//, '').toLowerCase() === 'graphql') return '`gh api graphql` can run mutations: sub-agents make REST GET requests only.';
+  if (/^\/?graphql([/?#]|$)/i.test(endpoint)) return '`gh api graphql` can run mutations: sub-agents make REST GET requests only.';
   if (endpoint.includes('://')) return `\`gh api ${endpoint}\`: an endpoint is a path on the API, not a URL.`;
   return null;
 }
