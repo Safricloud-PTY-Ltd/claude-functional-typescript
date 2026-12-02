@@ -1,8 +1,8 @@
 name: setup
 description: >-
-  Node 24, and the bash a user's machine runs the hooks with: on macOS the system bash 3.2 put
-  first on PATH (the image also carries a newer one), on Windows Git Bash. Fails if node would
-  spawn any other bash.
+  Node 24, and the bash a user's machine runs the hooks with, put first on PATH: on macOS the
+  system bash 3.2, ahead of any newer one an image or a later step adds; on Windows Git Bash,
+  ahead of WSL's. Fails if node would spawn any other bash.
 runs:
   using: composite
   steps:
@@ -15,6 +15,11 @@ runs:
         mkdir -p "$RUNNER_TEMP/system-bash"
         ln -sf /bin/bash "$RUNNER_TEMP/system-bash/bash"
         echo "$RUNNER_TEMP/system-bash" >> "$GITHUB_PATH"
+    # The image also has WSL's C:\Windows\System32\bash.exe, which a PATH search can reach
+    # first; Git Bash is where the runner-images readme says (gitbash.exe).
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: echo 'C:\Program Files\Git\bin' >> "$GITHUB_PATH"
     # What node itself spawns as `bash`, since that is how the hooks' tests and the smoke test
     # start it.
     - shell: bash
