@@ -2,7 +2,9 @@
 // Runs a test-writer or implementor brief on Codex (GPT) instead of a Claude sub-agent.
 // Codex runs outside Claude's hooks, so this script supplies the containment: it records every
 // file's hash before the run and, when the run ends, classifies every changed file against the
-// brief's allowed list and the live territories. It never reverts anything; the architect decides.
+// brief's allowed list, the role's write rules (the path rules implementor.md and test-writer.md
+// state, which guard-writes.sh enforces on a Claude sub-agent) and the live territories. It never
+// reverts anything; the architect decides.
 //
 //   node codex-subagent.cjs start  <test-writer|implementor> <workstream> <brief.md> <allowed.txt> <outdir> [effort]
 //   node codex-subagent.cjs wait   <outdir> [seconds=540]     prints the report when done; exit 3 if still running,
@@ -22,19 +24,30 @@ const { spawnSync, execFileSync } = require('node:child_process');
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 // Per-role model, effort and speed from .claude/settings.json `env` (CLAUDE.md, Models).
 // CODEX_SUBAGENT_MODEL is the old single knob, read only when the role's _MODEL is empty.
-const TIERS = ['default', 'fast', 'ultrafast'];
-const roleConfig = (role) => {
-  const v = (k) => (process.env[`CODEX_${role.toUpperCase().replace(/-/g, '_')}_${k}`] || '').trim();
-  return { model: v('MODEL') || process.env.CODEX_SUBAGENT_MODEL || 'gpt-6-astra', effort: v('EFFORT') || 'medium', tier: v('TIER') };
+// Speeds, measured on codex-cli 0.171.0 with gpt-6.2-sol and gpt-6.2-astra (2026-12-02), in output
+// tokens a second: default 50, priority 72, ultrafast 280 to 400. `fast` is Codex's own alias for
+// `priority` (the session records it as priority, and it ran at 72).
+const TIERS = ['default', 'fast', 'priority', 'ultrafast'];
+const FALLBACK_MODEL = 'gpt-6.2-astra';
+const roleConfig = (role, env = process.env) => {
+  const v = (k) => (env[`CODEX_${role.toUpperCase().replace(/-/g, '_')}_${k}`] || '').trim();
+  return { model: v('MODEL') || env.CODEX_SUBAGENT_MODEL || FALLBACK_MODEL, effort: v('EFFORT') || 'medium', tier: v('TIER') };
 };
-const ALLOWED_MODELS = (process.env.CODEX_ALLOWED_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean);
-// Codex accepts an unknown service_tier silently (measured 2026-10-28), so the check is here.
-const checkConfig = ({ model, tier }) => {
-  if (ALLOWED_MODELS.length && !ALLOWED_MODELS.includes(model)) die(`model ${model} isn't allowed here; CODEX_ALLOWED_MODELS (.claude/settings.json env) is ${ALLOWED_MODELS.join(', ')}`);
-  if (tier && !TIERS.includes(tier)) die(`speed ${tier} isn't one of ${TIERS.join(', ')} (the role's *_TIER in .claude/settings.json env)`);
+const allowedModels = (env = process.env) => (env.CODEX_ALLOWED_MODELS || '').split(',').map((s) => s.trim()).filter(Boolean);
+// An unknown service_tier is only a warning to Codex: it drops the tier from the request and the
+// run still exits 0 (measured 2026-12-02), so the check is here. Returns the refusal, if any.
+const configError = ({ model, tier }, allowed) => {
+  if (allowed.length && !allowed.includes(model)) return `model ${model} isn't allowed here; CODEX_ALLOWED_MODELS (.claude/settings.json env) is ${allowed.join(', ')}`;
+  if (tier && !TIERS.includes(tier)) return `speed ${tier} isn't one of ${TIERS.join(', ')} (the role's *_TIER in .claude/settings.json env)`;
+  return undefined;
+};
+const checkConfig = (cfg) => {
+  const error = configError(cfg, allowedModels());
+  if (error) die(error);
 };
 
 // Codex's JS entry, run with this Node so no shell has to quote paths that contain spaces.
+// Looked up only when a run starts, so loading this file (as the tests do) spawns nothing.
 const findCodexJs = () => {
   const entry = (dir) => path.join(dir, '@openai', 'codex', 'bin', 'codex.js');
   const quick = [process.env.CODEX_JS, process.env.APPDATA && entry(path.join(process.env.APPDATA, 'npm', 'node_modules'))]
@@ -45,7 +58,6 @@ const findCodexJs = () => {
     return fs.existsSync(global) ? global : '';
   } catch { return ''; }
 };
-const CODEX_JS = findCodexJs();
 const territory = require(path.join(ROOT, '.claude', 'hooks', 'territory.cjs'));
 
 const die = (msg) => { process.stderr.write(`codex-subagent: ${msg}\n`); process.exit(2); };
@@ -61,22 +73,39 @@ function snapshot() {
   return hashes;
 }
 
-function buildPrompt(role, workstream, brief, allowed) {
+// The implementor's two rules, in implementor.md's words (the tests hold them to it). The file
+// check below enforces the first; the second is here so no brief has to grant the imports itself.
+const IMPLEMENTOR_FILES = "An implementor edits only an existing `.ts` or `.tsx` file under `packages/<pkg>/src/` that carries an `@stub` marker, and never a barrel (`index.ts`, `index.tsx`) or a `types.ts`, whatever it carries: those are the architect's.";
+const IMPLEMENTOR_IMPORTS = "The implementor adds the imports its body needs, of functions and types that already exist, and lists each under Deviations in its report. It never changes the signature, the JSDoc or the tests, and adds no function: one that doesn't exist yet is a NEEDS.";
+
+// The documents every run is given, in prompt order.
+const readDocs = (role) => ({
+  roleFile: stripFrontmatter(read(path.join(ROOT, '.claude', 'agents', `${role}.md`))),
+  claudeMd: read(path.join(ROOT, 'CLAUDE.md')),
+  standards: stripFrontmatter(read(path.join(ROOT, '.claude', 'skills', 'code-standards', 'SKILL.md'))),
+});
+
+function buildPrompt(role, workstream, brief, allowed, docs) {
   return [
     `You are the ${role} sub-agent for architect ${workstream}, running on Codex in this repository (${ROOT}).`,
     `Follow your role file below. Differences because you run on Codex, not Claude Code:`,
     `- This repository's AGENTS.md describes Codex working alone as the owner of a whole task. You are not that here: you are a sub-agent with one brief. Where AGENTS.md and this prompt differ (scope, git, commits, PRs, asking the owner), this prompt and your role file win.`,
     `- Edit files only with apply_patch. Create or edit ONLY the files listed under "Allowed files"; any other write is a violation the architect will see.`,
+    ...(role === 'implementor' ? [
+      `- ${IMPLEMENTOR_FILES} The file check flags a write that breaks this even when your allowed list names the file.`,
+      `- ${IMPLEMENTOR_IMPORTS}`,
+    ] : []),
     `- Never run git commands that change state (add, commit, checkout, restore, stash, reset). Read-only git is fine.`,
     `- Run exactly the validation commands your brief names (pnpm exec vitest/tsgo/eslint/prettier on your paths). Never pnpm check, never the full suite.`,
+    `- You may spawn Codex sub-agents. Give each one your allowed-files list and every rule in this list, verbatim: they don't see this prompt, and their writes land in this checkout and count as yours. Wait for every one to finish before your final message.`,
     `- Your final message is your report, in the format your role file gives. Start each text block with your brief id.`,
     '',
     '===== ROLE FILE =====',
-    stripFrontmatter(read(path.join(ROOT, '.claude', 'agents', `${role}.md`))),
+    docs.roleFile,
     '===== REPOSITORY INSTRUCTIONS (CLAUDE.md) =====',
-    read(path.join(ROOT, 'CLAUDE.md')),
+    docs.claudeMd,
     '===== CODE STANDARDS (the rulebook you are checked against) =====',
-    stripFrontmatter(read(path.join(ROOT, '.claude', 'skills', 'code-standards', 'SKILL.md'))),
+    docs.standards,
     '===== YOUR BRIEF =====',
     brief,
     '===== ALLOWED FILES (the only files you may create or edit) =====',
@@ -84,27 +113,31 @@ function buildPrompt(role, workstream, brief, allowed) {
   ].join('\n');
 }
 
-const codexArgs = (meta, lastFile) => [
+// The arguments after `node`, for a start or for a resume of meta.threadId; the prompt goes on stdin.
+const codexArgv = (codexJs, meta, lastFile, mode) => [
+  codexJs, 'exec', ...(mode === 'resume' ? ['resume', meta.threadId] : []),
   // `exec resume` accepts neither -s nor -C, so the sandbox is a config override and the working
   // directory comes from the spawn's cwd; both forms then work for start and resume alike.
-  CODEX_JS, 'exec', '--json', '-m', meta.model, '-c', `model_reasoning_effort=${meta.effort}`,
+  '--json', '-m', meta.model, '-c', `model_reasoning_effort=${meta.effort}`,
   ...(meta.tier ? ['-c', `service_tier=${meta.tier}`] : []),
+  // Sub-agent spawning, said outright (owner, 2026-12-02). On codex-cli 0.171.0 the 6.x models'
+  // catalogue entry (multi_agent_version v2) already gives every session the spawn_agent tools,
+  // with this feature on or off (measured); the flag keeps them if a later CLI gates on it.
+  '-c', 'features.multi_agent_v2=true',
   '-c', 'sandbox_mode=workspace-write',
   '-c', 'shell_environment_policy.inherit=all', '-c', 'shell_environment_policy.ignore_default_excludes=true',
-  '-o', lastFile,
+  '-o', lastFile, '-',
 ];
 
 // Runs codex synchronously, then writes the exit code and the report.
-function run(outdir, mode) {
+function run(outdir, mode, codexJs) {
   const saved = JSON.parse(read(path.join(outdir, 'meta.json')));
   // Runs started before the per-role settings existed carry no model or tier; fill from the role.
   const meta = { ...roleConfig(saved.role), ...saved };
   const n = mode === 'resume' ? meta.turns : 0;
   const prompt = mode === 'resume' ? read(path.join(outdir, `message-${n}.md`)) : read(path.join(outdir, 'prompt.md'));
   const last = path.join(outdir, `last-${n}.md`);
-  let args = codexArgs(meta, last);
-  if (mode === 'resume') args = [CODEX_JS, 'exec', 'resume', meta.threadId, ...args.slice(2)];
-  const r = spawnSync(process.execPath, [...args, '-'], {
+  const r = spawnSync(process.execPath, codexArgv(codexJs, meta, last, mode), {
     input: prompt, cwd: ROOT, maxBuffer: 1 << 28, encoding: 'utf8',
   });
   fs.writeFileSync(path.join(outdir, `events-${n}.jsonl`), r.stdout || '');
@@ -113,7 +146,7 @@ function run(outdir, mode) {
     .find((e) => e && (e.type === 'thread.started' || e.thread_id));
   if (thread && !meta.threadId) meta.threadId = thread.thread_id || thread.id;
   fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
-  fs.writeFileSync(path.join(outdir, 'report.md'), report(outdir, meta, n, r.status));
+  fs.writeFileSync(path.join(outdir, 'report.md'), report(outdir, meta, n, r.status, r.stdout || ''));
   fs.writeFileSync(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
 }
 
@@ -132,7 +165,61 @@ function findSiblings(outdir) {
     .map(parse).filter((m) => m && Array.isArray(m.allowed));
 }
 
-function report(outdir, meta, n, status) {
+// A test-writer's and an implementor's write rules, on paths alone. Territories and locks are
+// the guard's alone; a deletion, which Edit and Write can't make, is never the role's.
+const SRC_ROOT = /^(packages\/[^/]+\/)?src\//;
+const TEST_FILE = /\.test(-d)?\.tsx?$/;
+const ARCHITECTS_FILES = new Set(['index.ts', 'index.tsx', 'types.ts']);
+
+// Why this change breaks the role's write rules, or undefined.
+// `existedBefore(rel)` answers from the snapshot taken at start; `stubbed` lists the allowed files
+// that carried an @stub marker then (undefined for a run started before it was recorded).
+function guardRefusal(role, rel, kind, { existedBefore, stubbed }) {
+  if (kind === 'deleted') return `a ${role} never deletes files`;
+  if (!SRC_ROOT.test(rel)) return `a ${role} writes only under packages/<pkg>/src/ (or src/ in a repo bootstrapped before the workspace layout)`;
+  const isTest = TEST_FILE.test(rel);
+  if (role === 'test-writer') {
+    if (!isTest) return 'a test-writer writes only *.test.ts(x) and *.test-d.ts(x) files';
+    const base = rel.replace(TEST_FILE, '').replace(/\.slow$/, '').replace(/\.perf$/, '');
+    return existedBefore(`${base}.ts`) || existedBefore(`${base}.tsx`) ? undefined : `no contract at ${base}.ts or ${base}.tsx when the brief started`;
+  }
+  if (isTest) return 'an implementor never edits tests';
+  if (kind === 'created') return 'an implementor never creates files';
+  if (ARCHITECTS_FILES.has(path.posix.basename(rel))) return "a barrel (index.ts, index.tsx) or a types.ts is the architect's, whatever it carries";
+  if (!/\.tsx?$/.test(rel)) return 'an implementor edits only .ts and .tsx files';
+  if (stubbed && !stubbed.includes(rel)) return 'it carried no @stub marker when the brief started';
+  return undefined;
+}
+
+// One line of the file check. An allowed file the role may not write is REFUSED: the allowed list
+// was wrong, and the role's rules (a Claude sub-agent's guard) would have stopped the write.
+function fileLine({ file, kind, allowed, refusal, owners, siblingBriefId, workstream }) {
+  if (allowed.has(file)) return refusal ? `- REFUSED ${kind} ${file} — ${refusal}` : `- ok      ${kind} ${file}`;
+  const why = siblingBriefId ? `allowed to concurrent brief ${siblingBriefId} (probably that one)`
+    : owners.length === 0 ? 'RESERVE — no territory: a stray write unless the orchestrator made it'
+    : owners.includes(workstream) ? `STRAY — in ${workstream}'s territory but not in this brief's allowed list`
+    : `in ${owners.join(', ')}'s territory (probably a sibling architect's agent)`;
+  return `- CHECK   ${kind} ${file} — ${why}`;
+}
+
+// Every error Codex reported in a run's --json events, once each with a count. A speed the model
+// doesn't advertise arrives here (Codex drops it from the request and still exits 0).
+function codexErrors(stdout) {
+  const counts = new Map();
+  for (const line of stdout.split('\n')) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    const message = e?.type === 'error' ? e.message
+      : e?.type === 'item.completed' && e.item?.type === 'error' ? e.item.message
+      : e?.type === 'turn.failed' ? e.error?.message : undefined;
+    if (typeof message !== 'string') continue;
+    const text = message.replace(/\s+/g, ' ').trim().slice(0, 400);
+    counts.set(text, (counts.get(text) || 0) + 1);
+  }
+  return [...counts].map(([text, count]) => (count > 1 ? `${text} (×${count})` : text));
+}
+
+function report(outdir, meta, n, status, stdout) {
   const before = JSON.parse(read(path.join(outdir, 'before.json')));
   const after = snapshot();
   const allowed = new Set(meta.allowed);
@@ -140,21 +227,23 @@ function report(outdir, meta, n, status) {
   const siblings = findSiblings(outdir);
   const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])]
     .filter((f) => before[f] !== after[f]).sort();
-  const lines = changed.map((f) => {
-    const kind = !(f in after) ? 'deleted' : !(f in before) ? 'created' : 'modified';
-    if (allowed.has(f)) return `- ok      ${kind} ${f}`;
-    const owners = territory.holders(territories, f).map((t) => t.name);
-    const brief = siblings.find((s) => s.allowed.includes(f));
-    const why = brief ? `allowed to concurrent brief ${brief.briefId} (probably that one)`
-      : owners.length === 0 ? 'RESERVE — no territory: a stray write unless the orchestrator made it'
-      : owners.includes(meta.workstream) ? `STRAY — in ${meta.workstream}'s territory but not in this brief's allowed list`
-      : `in ${owners.join(', ')}'s territory (probably a sibling architect's agent)`;
-    return `- CHECK   ${kind} ${f} — ${why}`;
+  const lines = changed.map((file) => {
+    const kind = !(file in after) ? 'deleted' : !(file in before) ? 'created' : 'modified';
+    return fileLine({
+      file, kind, allowed, workstream: meta.workstream,
+      refusal: guardRefusal(meta.role, file, kind, { existedBefore: (f) => f in before, stubbed: meta.stubbed }),
+      owners: territory.holders(territories, file).map((t) => t.name),
+      siblingBriefId: siblings.find((s) => s.allowed.includes(file))?.briefId,
+    });
   });
+  const errors = codexErrors(stdout);
+  const tierDropped = errors.some((e) => /service tier .* will be omitted/i.test(e));
+  const speed = meta.tier ? `, ${meta.tier}${tierDropped ? ' (dropped by Codex; see errors)' : ''}` : '';
   const lastFile = path.join(outdir, `last-${n}.md`);
   return [
-    `# ${meta.briefId} (${meta.role}, ${meta.model}, ${meta.effort}${meta.tier ? `, ${meta.tier}` : ''}) — turn ${n}, codex exit ${status}`,
+    `# ${meta.briefId} (${meta.role}, ${meta.model}, ${meta.effort}${speed}) — turn ${n}, codex exit ${status}`,
     `Thread: ${meta.threadId || 'unknown'}`,
+    ...(errors.length ? ['', '## Codex errors', ...errors.map((e) => `- ${e}`)] : []),
     '',
     '## Files changed since the brief started',
     lines.length ? lines.join('\n') : '- none',
@@ -171,11 +260,13 @@ function report(outdir, meta, n, status) {
 // sharing one. With the detached runner a console window flashed on every brief on Windows;
 // with this foreground launcher a real brief ran with no window (owner-observed, 2026-10-28).
 // The pid lets `wait` tell a killed run from a slow one.
-function launch(outdir, mode) {
+function launch(outdir, mode, codexJs) {
   const metaFile = path.join(outdir, 'meta.json');
   fs.writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(read(metaFile)), pid: process.pid }, null, 2));
-  run(outdir, mode);
+  run(outdir, mode, codexJs);
 }
+
+const codexOrDie = () => findCodexJs() || die('codex CLI not found (npm i -g @openai/codex, or set CODEX_JS to its bin/codex.js)');
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -191,7 +282,7 @@ function wait(outdir, seconds) {
   process.stdout.write(read(path.join(outdir, 'report.md')) + '\n');
 }
 
-module.exports = { findSiblings };
+module.exports = { findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, codexErrors };
 
 const [cmd, ...a] = require.main === module ? process.argv.slice(2) : ['--required'];
 if (cmd === '--required') {
@@ -199,7 +290,7 @@ if (cmd === '--required') {
 } else if (cmd === 'start') {
   const [role, workstream, briefFile, allowedFile, outdir, effortArg] = a;
   if (!['test-writer', 'implementor'].includes(role) || !outdir) die('usage: start <test-writer|implementor> <workstream> <brief.md> <allowed.txt> <outdir> [effort]');
-  if (!CODEX_JS) die('codex CLI not found (npm i -g @openai/codex, or set CODEX_JS to its bin/codex.js)');
+  const codexJs = codexOrDie();
   // The role's settings, with the brief's own effort as a one-off override. Checked before any
   // directory exists, so a refusal leaves nothing behind.
   const cfg = roleConfig(role);
@@ -211,22 +302,25 @@ if (cmd === '--required') {
   const brief = read(briefFile);
   const allowed = read(allowedFile).split(/\r?\n/).map((s) => s.trim().replace(/\\/g, '/')).filter(Boolean);
   const briefId = (brief.match(/Brief\s+([TI]-[\w.-]+)/) || [])[1] || path.basename(outdir);
-  fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify({ briefId, role, workstream, model, effort, tier, allowed, turns: 0 }, null, 2));
+  // The guard checks the marker before a write; afterwards an implemented body has dropped it.
+  const stubbed = allowed.filter((f) => { try { return read(path.join(ROOT, f)).includes('@stub'); } catch { return false; } });
+  fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify({ briefId, role, workstream, model, effort, tier, allowed, stubbed, turns: 0 }, null, 2));
   fs.writeFileSync(path.join(outdir, 'before.json'), JSON.stringify(snapshot()));
-  fs.writeFileSync(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed));
+  fs.writeFileSync(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed, readDocs(role)));
   process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}"\n`);
-  launch(outdir, 'start');
+  launch(outdir, 'start', codexJs);
 } else if (cmd === 'resume') {
   const [outdir, messageFile] = a;
   const meta = JSON.parse(read(path.join(outdir, 'meta.json')));
   if (!fs.existsSync(path.join(outdir, `exit-${meta.turns}`)) && !(meta.pid && !alive(meta.pid))) die(`${meta.briefId} is still running`);
   if (!meta.threadId) die(`${meta.briefId} has no Codex thread id to resume; start a fresh brief`);
   checkConfig({ ...roleConfig(meta.role), ...meta });
+  const codexJs = codexOrDie();
   meta.turns += 1;
   fs.writeFileSync(path.join(outdir, `message-${meta.turns}.md`), read(messageFile));
   fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
   process.stdout.write(`${meta.briefId}: resumed (turn ${meta.turns})\n`);
-  launch(outdir, 'resume');
+  launch(outdir, 'resume', codexJs);
 } else if (cmd === 'wait') {
   wait(a[0], Number(a[1] || 540));
 } else {

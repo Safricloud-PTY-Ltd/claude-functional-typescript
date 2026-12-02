@@ -14,8 +14,22 @@ still holds; only the way a brief is dispatched changes.
 
 - **No hooks.** Codex runs outside `.claude/hooks/`: no territory write-guard, no file locks, no
   post-edit typecheck/lint. The wrapper replaces the guard with a **file check**: it hashes every
-  file before the run and, when the run ends, lists every changed file as `ok` (in the brief's
-  allowed list) or `CHECK` with its likely owner. It never reverts anything.
+  file before the run (and notes which allowed files carry an `@stub` marker) and, when the run
+  ends, lists every changed file as `ok` (in the brief's allowed list), `REFUSED` (in the allowed
+  list, but a write the role never makes, deletions included), or `CHECK` with its likely owner.
+  It never reverts anything. For an implementor, `REFUSED` applies the role's rule: An
+  implementor edits only an existing `.ts` or `.tsx` file under `packages/<pkg>/src/` that
+  carries an `@stub` marker, and never a barrel (`index.ts`, `index.tsx`) or a `types.ts`,
+  whatever it carries: those are the architect's. For a test-writer: only `*.test.ts(x)` and
+  `*.test-d.ts(x)` files under a `src/` root, beside a contract that existed when the brief
+  started.
+- **It may spawn its own Codex sub-agents.** The scripts pass `-c features.multi_agent_v2=true`;
+  on codex-cli 0.171.0 the 6.x models get the `spawn_agent` tools with or without it (measured
+  2026-12-02). A child writes into this checkout, so the file check sees its writes and
+  attributes them to the brief. The prompt tells the run to hand each child its allowed list and
+  rules and to wait for them all. By the catalogue (`codex debug models`, not measured), children
+  run at the model's `multi_agent_reasoning_effort`, `xhigh` for the 6.x models, whatever the
+  brief's effort.
 - **It can't commit.** Codex's sandbox keeps `.git` read-only, and the prompt forbids state-changing
   git. You commit, as before.
 - **It runs in the background**: start and resume it with the Bash tool's `run_in_background`,
@@ -55,10 +69,14 @@ still holds; only the way a brief is dispatched changes.
 
    Model, effort and speed come from the role's settings (CLAUDE.md **Models**); the 6th `start`
    argument overrides the effort for one brief (`high` for a brief you'd call hard). A model
-   outside `CODEX_ALLOWED_MODELS` or a speed other than `default`, `fast`, `ultrafast` is refused
-   before anything starts. Use a Bash timeout of 600000 on `wait`.
-3. Read the report: the **Files changed** list first, then Codex's own report. Every `CHECK` line is
-   yours to resolve before you go on:
+   outside `CODEX_ALLOWED_MODELS` or a speed other than `default`, `fast`, `priority`,
+   `ultrafast` is refused before anything starts. Use a Bash timeout of 600000 on `wait`.
+3. Read the report: **Codex errors** if there are any (a speed the model doesn't offer shows here
+   and in the header as dropped: Codex leaves it out of the request and still exits 0), then the
+   **Files changed** list, then Codex's own report. Every `REFUSED` line is yours to resolve
+   before you go on: the allowed list named a file the role may not write. Read the diff. A
+   change to a barrel, a `types.ts` or a non-TS file is yours to make: redo it yourself if it's
+   right, undo it with Edit if not, and resume the run telling it why. Every `CHECK` line too:
    - `allowed to concurrent brief …` — another of your own runs wrote it; confirm in that report.
    - `in <ws>'s territory` — almost always a sibling architect's agent; leave it.
    - `STRAY` (your territory, not allowed) or `RESERVE` — Codex wrote outside its brief. Read the
@@ -79,8 +97,11 @@ still holds; only the way a brief is dispatched changes.
 ## Notes
 
 - **Each run starts cold.** A standing rule told to one run is unknown to the next: put every
-  permission the brief grants in the brief itself, every time (most often: "you may add the
-  imports the body needs"; four of nineteen implementor runs stopped on its absence).
+  permission the brief grants in the brief itself, every time. The one most often missed, the
+  imports (four of nineteen implementor runs stopped on its absence), is now in every
+  implementor's prompt: The implementor adds the imports its body needs, of functions and types
+  that already exist, and lists each under Deviations in its report. It never changes the
+  signature, the JSDoc or the tests, and adds no function: one that doesn't exist yet is a NEEDS.
 
 - **Codex can read only inside this repo.** Its sandbox is the checkout: a path in another
   repository or in the scratchpad is unreadable, and the agent either asks or writes something
@@ -89,8 +110,8 @@ still holds; only the way a brief is dispatched changes.
   repo (`private-fixtures/`, `.cache/`) are readable. A "run it against the real asset" check on
   anything outside the repo is yours to do by hand.
 
-- Codex gets your brief, its role file (`.claude/agents/test-writer.md` or `implementor.md`),
-  `CLAUDE.md` and the code-standards skill, in that order. Briefs must name every file to read,
+- Codex gets its role file (`.claude/agents/test-writer.md` or `implementor.md`), `CLAUDE.md`,
+  the code-standards skill and your brief, in that order. Briefs must name every file to read,
   as before; it has no memory of earlier briefs.
 - Never point two concurrent briefs at the same file.
 - If `wait` reports `no final message`, read `run/stderr-<n>.log`; a quota or rate-limit error

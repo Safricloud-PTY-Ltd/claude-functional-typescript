@@ -8,7 +8,7 @@
     "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "300",
     "CODEX_ALLOWED_MODELS": "gpt-6.2-astra,gpt-6.2-sol",
     "CODEX_REVIEW_MODEL": "gpt-6.2-astra",
-    "CODEX_REVIEW_EFFORT": "medium",
+    "CODEX_REVIEW_EFFORT": "ultra",
     "CODEX_REVIEW_TIER": "",
     "CODEX_TEST_WRITER_MODEL": "gpt-6.2-astra",
     "CODEX_TEST_WRITER_EFFORT": "medium",
