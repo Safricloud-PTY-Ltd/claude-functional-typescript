@@ -65,8 +65,10 @@ const TREE = {
   variable: 'delete|remove get list|ls set',
   workflow: 'disable enable list|ls run view',
 };
-// gh help's topics, which are commands of their own, and the hidden `version`.
-const HELP_TOPICS = ['environment', 'exit-codes', 'formatting', 'mintty', 'reference', 'version'];
+// gh help's topics, which are commands of their own, and gh's hidden root commands (version,
+// accessibility and its alias a11y, actions, credits): with TREE's keys, every root command in
+// gh 2.89's root.go. `gh help` on any of them prints help and runs nothing.
+const HELP_TOPICS = ['environment', 'exit-codes', 'formatting', 'mintty', 'reference', 'version', 'accessibility', 'a11y', 'actions', 'credits'];
 // Where -h is a value (a hostname, a host, a homepage), not help.
 const H_TAKES_VALUE = new Set(['auth login', 'auth logout', 'auth refresh', 'auth setup-git',
   'auth status', 'auth switch', 'auth token', 'config get', 'config list', 'config set',
@@ -192,22 +194,16 @@ function shortFlags(word, values) {
   return (end < 0 ? letters : letters.slice(0, end)).join('');
 }
 
-// The words gh reads as options: up to a standalone `--` (after it, search terms such as
-// `-workflow` are arguments), and without the word a short flag takes as its value when the
-// cluster ends on it (`-l -w` is the label -w). pflag hands a value-taking long option the next
-// word whatever it is, so a `--` right after a long option written without `=` may be its value
-// (`--label -- --web` opens a browser): the words after that `--` are read on. A long option's
-// value is read as a word too. Both can only refuse a read, never pass one.
-function optionWords(args, values) {
+// The words gh may read as options. Arity is ignored: no word is skipped as an option's value,
+// so a value that looks like a flag is judged as one (a label named -w is refused), which can only
+// refuse a read. The words end at a `--` only when the word before it doesn't start with `-`:
+// that word is an argument or a value, so the `--` really ends the options. After a word that
+// does (`--label --`, `-l --`), the `--` may be that option's value, and the words go on.
+function optionWords(args) {
   const out = [];
   for (let k = 0; k < args.length; k += 1) {
-    const w = args[k];
-    if (w === '--') {
-      if (k > 0 && /^--[^=]+$/.test(args[k - 1])) continue;
-      break;
-    }
-    out.push(w);
-    if (/^-[^-]/.test(w) && shortFlags(w, values).length === w.length - 2 && values.includes(w[w.length - 1])) k += 1;
+    if (args[k] === '--' && (k === 0 || !args[k - 1].startsWith('-'))) break;
+    out.push(args[k]);
   }
   return out;
 }
@@ -217,7 +213,7 @@ function readRefusal(words) {
   const name = path.join(' ');
   if (!READS.has(name)) return null;
   const values = valueShorts(name);
-  const options = optionWords(words.slice(path.length), values);
+  const options = optionWords(words.slice(path.length));
   const short = (letter) => options.some((w) => shortFlags(w, values).includes(letter));
   const long = (flag) => options.some((w) => new RegExp(`^--${flag}(=|$)`).test(w));
   // --web opens a browser on the owner's screen. The long form is refused on every read (one a
@@ -241,4 +237,4 @@ function ghRefusal(words) {
   return `\`gh ${shown}\` changes GitHub state, or the guard can't tell that it doesn't. ${SHAPES}`;
 }
 
-module.exports = { ghRefusal, commandPath, TREE, READS, WEB };
+module.exports = { ghRefusal, commandPath, TREE, READS, WEB, HELP_TOPICS, valueShorts };

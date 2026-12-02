@@ -42,6 +42,7 @@ test('the validation and reads the agent files and briefs name are allowed', () 
     `cd packages/app && pnpm exec vitest run src/x.test.ts`,
     `cd "$(pwd -W)" && pnpm exec vitest run ${F}.test.ts`,
     `cd "$(pwd -W)"; pnpm exec vitest run ${F}.test.ts`,
+    `cd "$(pwd -W)" && cd packages/app && pnpm exec vitest run src/x.test.ts`, 'cd .claude',
     `pnpm exec vitest run ${F}.test.ts || true`,
     `pnpm exec vitest run ${F}.test.ts\npnpm exec eslint ${F}.ts`,
   ]) {
@@ -81,6 +82,11 @@ test('shell writes are refused: no redirection, chaining into an unlisted comman
   refused('cd /tmp && ls', /inside the project/);
   // bash reads these as options: cd - goes to $OLDPWD, a bare cd -P or cd -L to $HOME.
   for (const command of ['cd - && ls', 'cd -P && ls', 'cd -L && ls', 'cd -P .claude && ls', 'cd -- .. && ls']) refused(command, /inside the project/);
+  // After a cd that fails, or one in a pipeline, bash stays put: cd comes first, then && only.
+  for (const command of ['cd .claude || ls', 'cd .claude; ls', 'cd .claude | ls', 'cd nowhere || cd ..', 'cd .claude && cd ..',
+    'ls && cd .claude', 'pnpm exec vitest run x && cd .claude && ls', 'cd .claude\nls']) {
+    refused(command, /`cd` comes first/);
+  }
   refused('cd "$(pwd -W)" && sed -i s/a/b/ x.ts', /is not on the list/);
 });
 

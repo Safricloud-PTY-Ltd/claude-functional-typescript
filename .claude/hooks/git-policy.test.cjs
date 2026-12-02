@@ -66,7 +66,9 @@ test('#40: per-command help counts only as the one flag, last, after an exact co
 test('help in every allowed shape, for every sub-agent that is not the git manager', () => {
   const shapes = ['gh', 'gh -h', 'gh --version', 'gh version', 'gh help', 'gh help issue create', 'gh help environment',
     'gh help ext', 'gh copilot --help', 'gh auth -h', 'gh auth status --help', 'gh repo create --help', 'gh cs ls --help',
-    'gh repo autolink list --help', 'gh codespace ports forward -h', 'gh ext list --help', 'gh api --help', 'gh pr co -h'];
+    'gh repo autolink list --help', 'gh codespace ports forward -h', 'gh ext list --help', 'gh api --help', 'gh pr co -h',
+    // gh's hidden root commands, built in: gh help prints their help.
+    'gh help actions', 'gh help accessibility', 'gh help a11y', 'gh help credits', 'gh help version'];
   for (const who of ['architect', 'test-writer', 'implementor', 'Explore']) {
     for (const command of shapes) allowed(ask(who, command), `${who}: ${command}`);
   }
@@ -114,8 +116,16 @@ test('a short flag that takes a value takes the rest of its cluster: -lworkflow 
     'gh cache list -kworkflow --limit 1 --json id', 'gh run list -w ci', 'gh secret list -aw',
     // After a standalone --, words are search terms; a short flag's value may be its own word.
     'gh search issues --repo o/r --limit 1 --json number -- -workflow', 'gh search issues x -- --web',
-    'gh issue list -l -w', 'gh issue list -S -w --limit 1']) {
+    // A value that starts with - is written attached, so it isn't judged as a flag.
+    'gh pr list --search=-review:none', 'gh pr list -S-review:none', 'gh issue list -l=-wip']) {
     allowed(ask('architect', command), command);
+  }
+  // Arity is ignored: a value word that looks like a browser flag is judged as one, which can
+  // only refuse. So a label named -w and a search for -review:x, written as separate words, are
+  // refused, and so is the label value -l whose next word the round-5 guard skipped.
+  for (const command of ['gh issue list -l -w', 'gh issue list -S -w --limit 1', 'gh issue list --label -l -w', 'gh issue list -l -wip',
+    'gh pr list -S -review:approved', 'gh issue list --label -l -- --web']) {
+    refused(ask('architect', command), /opens a browser/, command);
   }
   for (const command of ['gh issue list -w', 'gh issue list -wlbug', 'gh issue view 3 -cw', 'gh pr view 3 -cwR o/r', 'gh workflow view ci -yw',
     'gh issue list -w -- x', 'gh search issues -w -- term',

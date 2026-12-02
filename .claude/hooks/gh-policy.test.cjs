@@ -6,7 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { commandPath, TREE, READS, WEB } = require('./gh-policy.cjs');
+const { ghRefusal, commandPath, TREE, READS, WEB, HELP_TOPICS, valueShorts } = require('./gh-policy.cjs');
 
 // Every canonical path the tree names: its groups and their subcommands, aliases dropped.
 const PATHS = Object.entries(TREE).flatMap(([key, children]) => {
@@ -44,6 +44,29 @@ test('every path in the tree is one gh 2.89.0 has', { skip: !is289 && `gh is ${v
     .map((l) => l.replace(/^#+ gh /, '').replace(/ [<[{-].*$/, '').trim()));
   const missing = PATHS.filter((p) => !listed.has(p));
   assert.deepEqual(missing, [], `paths gh 2.89.0 doesn't list: ${missing.join(', ')}`);
+});
+
+// Every root command in gh 2.89's root.go: TREE's groups and the hidden ones. gh help on any of
+// them prints help, so each must pass.
+test('gh help takes every root command gh 2.89 has, the hidden ones included', () => {
+  const roots = [...Object.keys(TREE).filter((k) => !k.includes(' ')).flatMap((k) => k.split('|')), ...HELP_TOPICS];
+  for (const name of ['version', 'accessibility', 'a11y', 'actions', 'credits']) assert.ok(roots.includes(name), name);
+  for (const name of roots) assert.equal(ghRefusal(['help', name]), null, `gh help ${name}`);
+});
+
+// The one way the table could hide a browser or token flag: a letter it reads as taking a value
+// that the installed gh treats as a flag without one, so a w or t after it in a cluster would be
+// missed. `gh <read> --help -<letter>` parses the letter without running anything: "flag needs an
+// argument" (takes a value) and "unknown shorthand" (gh fails first) are safe; help is a hole.
+// Run against whatever gh is installed, so a later gh that changes a flag fails here.
+const hasGh = version.status === 0;
+test('no letter the table reads as taking a value is a flag without one, on the installed gh', { skip: !hasGh && 'gh is not installed' }, () => {
+  for (const read of [...WEB, 'auth status']) {
+    for (const letter of valueShorts(read)) {
+      const r = spawnSync('gh', [...read.split(' '), '--help', `-${letter}`], { encoding: 'utf8' });
+      assert.notEqual(r.status, 0, `gh ${read}: -${letter} takes no value on ${version.stdout.split('\n')[0]}, so a w or t after it would be missed`);
+    }
+  }
 });
 
 test('the reads said to open a browser with -w are exactly those whose help lists -w, --web', { skip: !is289 && 'gh is not 2.89.0' }, () => {

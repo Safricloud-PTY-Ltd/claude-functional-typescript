@@ -10,7 +10,7 @@
 //   pnpm exec eslint [--max-warnings <n> --no-warn-ignored -f <built-in> --] <paths>
 //   pnpm exec prettier [--check|-c --list-different|-l --ignore-unknown|-u] <paths>
 //   git and gh (judged by git-policy's read-only rules); cat ls grep head tail wc pwd echo true;
-//   cd <a folder inside the project>
+//   cd <a folder inside the project>, only first and followed only by && (or nothing)
 //
 // joined by && || ; | or a newline, with 2>&1-style descriptor copies, and nothing else: no &,
 // no ( ), no redirection to a file, no environment prefix, no word bash would expand. An exact
@@ -22,7 +22,6 @@
 // The limit: vitest runs the tests and the code under test, which can write any file. This stops
 // a casual `sed -i`, `tee` or `>`, not a test written to write files.
 'use strict';
-const path = require('node:path');
 const { fromShell, repoRelative } = require('./territory.cjs');
 
 const PWD_FIX = /^\s*cd "\$\(pwd -W\)"\s*(&&|;|$)/;
@@ -114,19 +113,25 @@ function workerRefusal(command, tokens, cwd, root) {
   const bad = tokens.find((t) => t.op && !JOINS.has(t.op) && t.op !== 'dup');
   if (bad) return why(bad.op === 'redirect' ? 'a redirection to a file' : `\`${bad.op}\``);
   if (tokens.some((t) => t.expands)) return why('a word the shell would expand ($, a glob, a brace list or a leading ~); quote it');
-  const segments = [[]];
-  tokens.forEach((t) => { if (JOINS.has(t.op)) segments.push([]); else if (!t.op) segments[segments.length - 1].push(t); });
-  let dir = fromShell(cwd);
-  for (const seg of segments.filter((s) => s.length)) {
-    const words = seg.map((t) => t.word);
-    if (!seg[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return why('an environment variable in front of a command');
+  // Each segment with the operator that follows it (null at the end).
+  const segments = [{ words: [], next: null }];
+  tokens.forEach((t) => {
+    if (JOINS.has(t.op)) { segments[segments.length - 1].next = t.op; segments.push({ words: [], next: null }); } else if (!t.op) segments[segments.length - 1].words.push(t);
+  });
+  for (const [k, seg] of segments.entries()) {
+    if (!seg.words.length) continue;
+    const words = seg.words.map((t) => t.word);
+    if (!seg.words[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return why('an environment variable in front of a command');
     const head = words[0];
     if (head === 'cd') {
+      // Only first, and only before && or nothing: after a cd that fails (`cd x || ...`,
+      // `cd x; ...`) or one inside a pipeline, bash stays where it was, so a later cd's folder
+      // could be judged from the wrong place.
+      if (k !== 0 || (seg.next !== null && seg.next !== '&&')) return why('`cd` comes first, followed only by && or nothing');
       // Canonical, as the designer's script check is: the project directory and the hook's cwd
       // can name one folder differently (an 8.3 name, a symlink such as macOS's /var).
       // bash reads a leading - as an option: `cd -` goes to $OLDPWD, a bare `cd -P` to $HOME.
-      if (words.length !== 2 || words[1].startsWith('-') || repoRelative(root, words[1], dir) === null) return why('`cd` takes one folder inside the project');
-      dir = path.resolve(dir, fromShell(words[1]));
+      if (words.length !== 2 || words[1].startsWith('-') || repoRelative(root, words[1], fromShell(cwd)) === null) return why('`cd` takes one folder inside the project');
       continue;
     }
     // Bare names only: ./evil/git is whatever program sits there, not git.
