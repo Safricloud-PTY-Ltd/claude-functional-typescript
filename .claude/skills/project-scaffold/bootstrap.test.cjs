@@ -237,6 +237,44 @@ test('copyAssets with overwrite replaces a hard-linked destination without touch
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
 });
 
+test('copyAssets without overwrite leaves a file that appears after the preflight alone', (t) => {
+  const dir = tempDir(t);
+  const late = path.join(dir, 'tsconfig.json');
+  const original = '{ "late": "these bytes" }\n';
+  // The seam runs after the preflight, before each write: the file appears in between.
+  const result = bootstrap.copyAssets(dir, 'demo', false, (to) => {
+    if (to === late) fs.writeFileSync(late, original);
+  });
+  assert.equal(fs.readFileSync(late, 'utf8'), original);
+  assert.deepEqual(result.clashes, [late]);
+  assert.ok(result.written >= 0 && result.written < bootstrap.listAssets().length);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
+});
+
+test('copyAssets writes nothing through a directory that became a link out of the target', (t) => {
+  const outside = tempDir(t);
+  const dir = tempDir(t);
+  // packages/ is made into a junction to another directory after the preflight passed.
+  const result = bootstrap.copyAssets(dir, 'demo', true, (to) => {
+    const packages = path.join(dir, 'packages');
+    if (to.startsWith(packages) && !fs.existsSync(packages)) fs.symlinkSync(outside, packages, 'junction');
+  });
+  assert.deepEqual(fs.readdirSync(outside), []);
+  assert.match(result.problems.join('\n'), /resolves outside/);
+});
+
+test('copyAssets with overwrite keeps a replaced file no broader than it was', { skip: process.platform === 'win32' && 'POSIX file modes' }, (t) => {
+  const dir = tempDir(t);
+  const secret = path.join(dir, 'package.json');
+  fs.writeFileSync(secret, 'private');
+  fs.chmodSync(secret, 0o600);
+  const previous = process.umask(0o002);
+  t.after(() => process.umask(previous));
+  bootstrap.copyAssets(dir, 'demo', true);
+  assert.equal(fs.statSync(secret).mode & 0o777, 0o600);
+  assert.notEqual(fs.readFileSync(secret, 'utf8'), 'private');
+});
+
 test('copyAssets refuses a destination that is a directory, even with overwrite', (t) => {
   const dir = tempDir(t);
   fs.mkdirSync(path.join(dir, 'package.json'));

@@ -61,9 +61,17 @@ package versions (see "Versions" below); copy them as they are, then adjust with
    10.16). The destinations: a file where a directory must go, or anything but a regular file
    where a file must go, stops the run whatever the flags. A regular file already there is a
    clash: every clash is listed and nothing written, and `--overwrite` replaces them (a
-   repository created with GitHub's `.gitignore`, or a rerun after a failed install). Every
-   file is written to a fresh temp file and renamed into place, so another name for the same
-   file (a hard link to a backup outside the target) keeps its bytes.
+   repository created with GitHub's `.gitignore`, or a rerun after a failed install).
+
+   The checks don't lock anything, so the copy re-checks as it writes. Every file is staged
+   in a fresh temp file beside its destination. Without `--overwrite` it is published by a
+   hard link (or a `COPYFILE_EXCL` copy where links aren't supported), which fails if a file
+   has appeared there since the check: that file keeps its bytes, the run stops and says how
+   many files it had written. With `--overwrite` the staged file is renamed over the old one,
+   so another name for the same file (a hard link to a backup outside the target) keeps its
+   bytes, and it takes the old file's permission bits, so a 0600 file stays 0600. Directories
+   are made one level at a time without following links, and a directory that has become a
+   link out of the target stops the run.
 
    `--target <dir>` builds elsewhere and `--no-lefthook` leaves lefthook out. `--no-install`
    only copies: it skips the git and pnpm checks, `git init` and every install, and leaves
@@ -459,6 +467,13 @@ zod 4.6.7.
   revoked proxy, a hostile fast-check fixture without `fc.toStringMethod`) were run on vitest
   5.1.2 and fast-check 4.11.0. The CI heap comment cites GitHub's runner table (16 GB public,
   8 GB private); the 8192 value was not measured on a private runner.
+- `bootstrap.cjs`'s writes, measured on Windows and in `node:24-alpine`: `linkSync` and
+  `copyFileSync(…, COPYFILE_EXCL)` onto an existing file both fail with EEXIST and leave it
+  unchanged. Tests, through a seam that runs between the preflight and each write: a file
+  that appears without `--overwrite` keeps its bytes and is reported; `packages/` turned into
+  a junction to another directory stops the copy with nothing written there (a recursive
+  mkdir had made `packages/app` through it); a 0600 file overwritten under umask 0002 stays
+  0600 (Linux only; Windows has no such bits).
 - ESLint, both ways: the barrel rule refused `export type Money = number` in an `index.ts` and
   passed `export type { A } from`, `export type * from`, `export * as c from`,
   `export { d } from` and a comment. A recording fake in `test-support/` passed (the old

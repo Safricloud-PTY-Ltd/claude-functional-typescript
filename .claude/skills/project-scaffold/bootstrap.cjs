@@ -173,15 +173,59 @@ function preflight(target, files) {
   return { problems: [...problems], clashes };
 }
 
+/** A fresh, unguessable sibling of `to` for staging its contents. */
+function tempBeside(to) {
+  return path.join(path.dirname(to), `.${path.basename(to)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+}
+
 /**
- * Writes a file by creating a fresh sibling and renaming it over the destination, never by
- * writing into the destination. Writing into it would change every other name of the same
- * file: a hard link to a backup outside the target, say. The rename replaces the directory
- * entry, so another name keeps its bytes. `wx` refuses to reuse a temp name that exists.
+ * Writes `text` to a new temp file created exclusively (never through an existing name) and
+ * returns its path. With `mode`, the file gets exactly those permission bits, whatever the
+ * umask; without, the usual 0o666 under the umask.
+ */
+function stage(to, text, mode) {
+  const temp = tempBeside(to);
+  const fd = fs.openSync(temp, 'wx', mode ?? 0o666);
+  try {
+    fs.writeFileSync(fd, text);
+    if (mode !== undefined) fs.fchmodSync(fd, mode);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return temp;
+}
+
+// Filesystems without hard links answer these; a copy with COPYFILE_EXCL is exclusive too.
+const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV', 'ENOSYS']);
+
+/**
+ * Publishes a file that must not exist yet. The staged copy is hard-linked into place, which
+ * fails with EEXIST if anything has appeared at `to` since the preflight, so a late file
+ * keeps its bytes; the caller reports it as a clash.
+ */
+function writeNew(to, text) {
+  const temp = stage(to, text);
+  try {
+    try {
+      fs.linkSync(temp, to);
+    } catch (error) {
+      if (!NO_HARD_LINKS.has(error.code)) throw error;
+      fs.copyFileSync(temp, to, fs.constants.COPYFILE_EXCL);
+    }
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+/**
+ * Replaces a file (--overwrite) by renaming a staged copy over it, never by writing into it:
+ * writing into it would change every other name of the same file, a hard link to a backup
+ * outside the target, say. The copy gets the replaced file's own permission bits, so a 0600
+ * file stays 0600 under any umask; a file that isn't there takes the new-file mode.
  */
 function writeReplacing(to, text) {
-  const temp = path.join(path.dirname(to), `.${path.basename(to)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
-  fs.writeFileSync(temp, text, { flag: 'wx' });
+  const existing = fs.lstatSync(to, { throwIfNoEntry: false });
+  const temp = stage(to, text, existing?.isFile() ? existing.mode & 0o777 : undefined);
   try {
     fs.renameSync(temp, to);
   } catch (error) {
@@ -191,19 +235,71 @@ function writeReplacing(to, text) {
 }
 
 /**
+ * Makes `dir` below the target one level at a time, never following a link: each level must
+ * be, or be made, a real directory. Returns the first level that isn't one (a file, or a
+ * symlink or junction that has appeared since the preflight), or undefined when all are.
+ * A recursive mkdir would follow such a link and make directories outside the target.
+ */
+function makeDirectories(target, dir) {
+  const parts = path.relative(target, dir).split(path.sep).filter(Boolean);
+  for (let i = 1; i <= parts.length; i += 1) {
+    const level = path.join(target, ...parts.slice(0, i));
+    if (kindAt(level) === 'none') {
+      try {
+        fs.mkdirSync(level);
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+    }
+    if (kindAt(level) !== 'dir') return level;
+  }
+  return undefined;
+}
+
+/** Whether `dir`, resolved through every link, is the target or inside it. */
+function insideTarget(realTarget, dir) {
+  const real = fs.realpathSync.native(dir);
+  const relative = path.relative(realTarget, real);
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+}
+
+/**
  * Copies the assets into target, renamed and named. Writes nothing when the preflight finds a
  * problem, or when a destination exists and overwrite is false; returns what it found instead.
+ * The preflight is a check, not a lock, so each write re-checks: a directory that now
+ * resolves outside the target stops the copy, and without overwrite a file that has appeared
+ * since is left alone and reported as a clash. `beforeWrite` is a seam for tests.
  */
-function copyAssets(target, name, overwrite) {
+function copyAssets(target, name, overwrite, beforeWrite = () => {}) {
   const files = listAssets().map((rel) => [rel, path.join(target, ...destination(rel).split('/'))]);
   const { problems, clashes } = preflight(target, files);
   if (problems.length > 0) return { problems, clashes: [] };
   if (clashes.length > 0 && !overwrite) return { problems: [], clashes };
+  const realTarget = fs.realpathSync.native(target);
+  let written = 0;
   for (const [rel, to] of files) {
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    writeReplacing(to, withName(fs.readFileSync(path.join(ASSETS, ...rel.split('/')), 'utf8'), name));
+    beforeWrite(to);
+    const blocked = makeDirectories(target, path.dirname(to));
+    if (blocked !== undefined) {
+      return { problems: [`${blocked} is no longer a directory (it resolves outside the target or isn't one); stopped`], clashes: [], written };
+    }
+    if (!insideTarget(realTarget, path.dirname(to))) {
+      return { problems: [`${path.dirname(to)} resolves outside ${target}; stopped`], clashes: [], written };
+    }
+    const text = withName(fs.readFileSync(path.join(ASSETS, ...rel.split('/')), 'utf8'), name);
+    if (overwrite) {
+      writeReplacing(to, text);
+    } else {
+      try {
+        writeNew(to, text);
+      } catch (error) {
+        if (error.code === 'EEXIST') return { problems: [], clashes: [to], written };
+        throw error;
+      }
+    }
+    written += 1;
   }
-  return { problems: [], clashes: [], written: files.length };
+  return { problems: [], clashes: [], written };
 }
 
 // pnpm 11 is the major the configs were measured on, and the first whose defaults the
@@ -307,13 +403,15 @@ function main(argv) {
     return 1;
   }
   const { problems, clashes, written } = copyAssets(target, options.name, options.overwrite);
+  // The preflight stops before any write; a re-check during the copy stops after some.
+  const sofar = written === undefined || written === 0 ? 'nothing was written' : `${written} files were written before it stopped`;
   if (problems.length > 0) {
-    process.stderr.write(`bootstrap: nothing was written:\n  ${problems.join('\n  ')}\n`);
+    process.stderr.write(`bootstrap: ${sofar}:\n  ${problems.join('\n  ')}\n`);
     return 1;
   }
   if (clashes.length > 0) {
     process.stderr.write(
-      `bootstrap: these exist already; nothing was written (--overwrite replaces them):\n  ${clashes.join('\n  ')}\n`,
+      `bootstrap: these exist already and were left alone; ${sofar} (--overwrite replaces them):\n  ${clashes.join('\n  ')}\n`,
     );
     return 1;
   }
