@@ -48,8 +48,10 @@ still holds; only the way a brief is dispatched changes.
   to resume. A resume keeps that check, and takes it itself if no `wait` saw the death. Taken
   after the death, it also holds anything that changed since, yours included.
   A run started by the older wrapper (no per-turn checks in `meta.json`) keeps its report too:
-  the first resume copies it to `report-legacy.md` and shows its file check, which covers every
-  turn so far, in each later report.
+  the first `wait` that finds it dead, or the first resume, copies `report.md` to
+  `report-legacy.md` before anything replaces it, and each later report shows its file check,
+  which covers every turn so far. Every step of this recording is safe to repeat: a `wait` or
+  resume stopped partway is completed by the next one.
 
 ## Dispatching a brief
 

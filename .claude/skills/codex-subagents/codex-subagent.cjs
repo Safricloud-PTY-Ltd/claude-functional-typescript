@@ -150,11 +150,26 @@ function run(outdir, mode, codexJs) {
   if (thread && !meta.threadId) meta.threadId = thread.thread_id || thread.id;
   // Each turn's file check is kept, so a resume's report still shows what earlier turns did.
   meta.audit = [...(meta.audit || []).filter((t) => t.turn !== n), { turn: n, lines: checkTurn(outdir, meta, n) }];
-  fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
-  const text = report(outdir, meta, n, r.status, r.stdout || '');
-  fs.writeFileSync(path.join(outdir, `report-${n}.md`), text);
-  fs.writeFileSync(path.join(outdir, 'report.md'), text);
+  saveMeta(outdir, meta);
+  publish(outdir, meta, n, r.status, r.stdout || '');
   fs.writeFileSync(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
+}
+
+// Writes whole or not at all: a crash mid-write leaves the previous file, never half of one.
+function writeAtomic(file, text) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
+}
+const saveMeta = (outdir, meta) => writeAtomic(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
+
+// Writes turn n's report to report-<n>.md and report.md, from meta and the run directory alone, so
+// writing it again gives the same text. Returns it.
+function publish(outdir, meta, n, status, stdout) {
+  const text = report(outdir, meta, n, status, stdout);
+  writeAtomic(path.join(outdir, `report-${n}.md`), text);
+  writeAtomic(path.join(outdir, 'report.md'), text);
+  return text;
 }
 
 // Turn n's file check, against its baseline and the tree as it is now.
@@ -289,6 +304,11 @@ const keptHeading = (t) => (t.legacy
   : t.died ? `## Turn ${t.turn}'s file check (kept; the turn died, so it was taken when that was found and may include later changes)`
     : `## Turn ${t.turn}'s file check (kept)`);
 
+// The heading for turn n's own check, which says what its baseline was (see baseline()).
+const ownHeading = (outdir, n) => (n === 0 ? '## Files changed since the brief started'
+  : fs.existsSync(path.join(outdir, `before-${n}.json`)) ? `## Files changed in turn ${n}, since the resume handoff`
+    : `## Files changed since the brief started (turn ${n} has no handoff snapshot, so this covers every turn)`);
+
 function report(outdir, meta, n, status, stdout) {
   const audit = meta.audit || [];
   const own = audit.find((t) => t.turn === n && !t.legacy);
@@ -303,8 +323,7 @@ function report(outdir, meta, n, status, stdout) {
     `Thread: ${meta.threadId || 'unknown'}`,
     ...(errors.length ? ['', '## Codex errors', ...errors.map((e) => `- ${e}`)] : []),
     '',
-    (n === 0 ? '## Files changed since the brief started' : `## Files changed in turn ${n}, since the resume handoff`)
-      + (own?.died ? ' (the turn died: checked when that was found, so it may include later changes)' : ''),
+    ownHeading(outdir, n) + (own?.died ? ' (the turn died: checked when that was found, so it may include later changes)' : ''),
     lines.length ? lines.join('\n') : '- none',
     ...earlier.flatMap((t) => ['', keptHeading(t), t.lines.length ? t.lines.join('\n') : '- none']),
     '',
@@ -339,30 +358,56 @@ function runState(outdir) {
   return { meta, done, died: gone && !done };
 }
 
-// A turn whose process died (its Bash task killed) wrote no file check. Take it the first time
-// the death is seen, by wait or by resume, against the turn's baseline, and write the turn's
-// report; once recorded it is kept, never recomputed. Returns the meta with it.
+// Recovery: wait and resume both meet a turn that died, and a run the earlier wrapper started.
+// Each step below writes its result before the next step can overwrite anything, so a process
+// stopped after any one write leaves a state the same step, run again, completes.
+
+// A turn whose process died (its Bash task killed) wrote no exit file. The first time the death
+// is seen, by wait or by resume, its file check is saved in meta.json marked died: the one run()
+// saved if it got that far, else one taken now against the turn's baseline. Every later call
+// reuses it. Both reports are then (re)written from meta, so a call stopped between the save
+// and the reports finishes them on the next. Returns the meta.
 function recordDeath(outdir, meta) {
   const n = meta.turns;
-  if ((meta.audit || []).some((t) => t.turn === n && t.died)) return meta;
-  const next = withDeadTurn(meta, checkTurn(outdir, meta, n));
-  fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(next, null, 2));
-  const text = report(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, '');
-  fs.writeFileSync(path.join(outdir, `report-${n}.md`), text);
-  fs.writeFileSync(path.join(outdir, 'report.md'), text);
+  const prior = (meta.audit || []).find((t) => t.turn === n && !t.legacy);
+  const recorded = Boolean(prior?.died);
+  const next = recorded ? meta : withDeadTurn(meta, prior ? prior.lines : checkTurn(outdir, meta, n));
+  if (!recorded) saveMeta(outdir, next);
+  publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, '');
   return next;
 }
 
 // A run the earlier wrapper started has no meta.audit, and its report.md holds a file check
-// cumulative since the brief started. Before a resume overwrites report.md, it is copied to
-// report-legacy.md and its file check is kept as the audit of the turns it covered (all of them
-// when the last turn finished, all but the last when that one died).
+// cumulative since the brief started. Its file check is kept as the audit of the turns it
+// covered (all of them when the last turn finished, all but the last when that one died; none
+// when no turn finished).
 function importLegacy(meta, text, lastDone) {
   const section = text.split(/\r?\n## /).find((s) => s.startsWith('Files changed since the brief started'));
   const lines = section ? section.split(/\r?\n/).slice(1).filter((l) => l.startsWith('- ') && l !== '- none') : [];
   const turn = lastDone ? meta.turns : meta.turns - 1;
-  return turn < 0 ? meta : { ...meta, audit: [{ turn, lines, legacy: true }] };
+  return { ...meta, audit: turn < 0 ? [] : [{ turn, lines, legacy: true }] };
 }
+
+// Adopts such a run before wait or resume replaces anything: report.md is copied to
+// report-legacy.md once, the import always reads that copy (report.md may have been rewritten
+// since a stopped attempt), and meta.json is saved last. A run with no report.md and no copy
+// (no turn of it has finished) has nothing to adopt.
+function adoptLegacy(outdir, meta, lastDone) {
+  if (Array.isArray(meta.audit)) return meta;
+  const current = path.join(outdir, 'report.md');
+  const archive = path.join(outdir, 'report-legacy.md');
+  if (!fs.existsSync(archive)) {
+    if (!fs.existsSync(current)) return meta;
+    fs.copyFileSync(current, archive);
+  }
+  const next = importLegacy(meta, read(archive), lastDone);
+  saveMeta(outdir, next);
+  return next;
+}
+
+// The next turn's meta: the turn count moved, the wrapper starting it as its pid from the first
+// write (wait would otherwise take the previous, dead pid for this turn's), and any grant merged.
+const nextTurn = (meta, added, hasStubFn, pid) => mergeGrant({ ...meta, turns: meta.turns + 1, pid }, added, hasStubFn);
 
 function wait(outdir, seconds) {
   const deadline = Date.now() + seconds * 1000;
@@ -373,9 +418,9 @@ function wait(outdir, seconds) {
   }
   const { meta } = state;
   if (state.died) {
-    recordDeath(outdir, meta);
+    recordDeath(outdir, adoptLegacy(outdir, meta, false));
     process.stdout.write(`${meta.briefId}: died (turn ${meta.turns}; pid ${meta.pid} gone, no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n`);
-    process.stdout.write(read(path.join(outdir, 'report.md')) + '\n');
+    process.stdout.write(read(path.join(outdir, `report-${meta.turns}.md`)) + '\n');
     process.exit(4);
   }
   if (!state.done) { process.stdout.write(`${meta.briefId}: still running (turn ${meta.turns})\n`); process.exit(3); }
@@ -389,7 +434,7 @@ const hasStub = (rel) => { try { return read(path.join(ROOT, rel)).includes('@st
 
 module.exports = {
   findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
-  resumePrompt, withDeadTurn, importLegacy, codexErrors, snapshot,
+  resumePrompt, withDeadTurn, importLegacy, nextTurn, codexErrors, snapshot,
 };
 
 const [cmd, ...a] = require.main === module ? process.argv.slice(2) : ['--required'];
@@ -411,8 +456,9 @@ if (cmd === '--required') {
   const allowed = parseList(read(allowedFile));
   const briefId = (brief.match(/Brief\s+([TI]-[\w.-]+)/) || [])[1] || path.basename(outdir);
   const stubbed = allowed.filter(hasStub);
-  fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify({ briefId, role, workstream, model, effort, tier, allowed, stubbed, turns: 0 }, null, 2));
-  fs.writeFileSync(path.join(outdir, 'before.json'), JSON.stringify(snapshot()));
+  // The baseline first, then meta.json with this wrapper's pid, so wait never sees a turn without one.
+  writeAtomic(path.join(outdir, 'before.json'), JSON.stringify(snapshot()));
+  saveMeta(outdir, { briefId, role, workstream, model, effort, tier, allowed, stubbed, turns: 0, pid: process.pid });
   fs.writeFileSync(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed, readDocs(role)));
   process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}"\n`);
   launch(outdir, 'start', codexJs);
@@ -425,16 +471,15 @@ if (cmd === '--required') {
   checkConfig({ ...roleConfig(saved.role), ...saved });
   const codexJs = codexOrDie();
   const added = addedFile ? parseList(read(addedFile)) : [];
-  const legacyReport = path.join(outdir, 'report.md');
-  const imported = Array.isArray(saved.audit) || !fs.existsSync(legacyReport) ? saved : importLegacy(saved, read(legacyReport), done);
-  if (imported !== saved) fs.copyFileSync(legacyReport, path.join(outdir, 'report-legacy.md'));
-  const checked = died ? recordDeath(outdir, imported) : imported;
-  const meta = mergeGrant({ ...checked, turns: saved.turns + 1 }, added, hasStub);
+  const adopted = adoptLegacy(outdir, saved, done);
+  const checked = died ? recordDeath(outdir, adopted) : adopted;
+  const meta = nextTurn(checked, added, hasStub, process.pid);
   // This turn's baseline: what the architect changed at handoff (a helper stub for a NEEDS, its
-  // tests, a fixed contract) is not the run's doing.
-  fs.writeFileSync(path.join(outdir, `before-${meta.turns}.json`), JSON.stringify(snapshot()));
-  fs.writeFileSync(path.join(outdir, `message-${meta.turns}.md`), resumePrompt(read(messageFile), added));
-  fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
+  // tests, a fixed contract) is not the run's doing. meta.json goes last: until it does, the
+  // previous turn is still the current one, and a resume run again redoes these two files.
+  writeAtomic(path.join(outdir, `before-${meta.turns}.json`), JSON.stringify(snapshot()));
+  writeAtomic(path.join(outdir, `message-${meta.turns}.md`), resumePrompt(read(messageFile), added));
+  saveMeta(outdir, meta);
   process.stdout.write(`${meta.briefId}: resumed (turn ${meta.turns})\n`);
   launch(outdir, 'resume', codexJs);
 } else if (cmd === 'wait') {
