@@ -189,8 +189,22 @@ function stage(to, text, mode) {
   try {
     fs.writeFileSync(fd, text);
     if (mode !== undefined) fs.fchmodSync(fd, mode);
-  } finally {
+  } catch (error) {
+    // A failed write (a full disk, say) leaves no temp file behind, and the caller sees the
+    // write's own error, not one from the cleanup.
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // the write's error is the one to report
+    }
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+  try {
     fs.closeSync(fd);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
   }
   return temp;
 }
@@ -223,8 +237,7 @@ function writeNew(to, text) {
  * outside the target, say. The copy gets the replaced file's own permission bits, so a 0600
  * file stays 0600 under any umask; a file that isn't there takes the new-file mode.
  */
-function writeReplacing(to, text) {
-  const existing = fs.lstatSync(to, { throwIfNoEntry: false });
+function writeReplacing(to, text, existing) {
   const temp = stage(to, text, existing?.isFile() ? existing.mode & 0o777 : undefined);
   try {
     fs.renameSync(temp, to);
@@ -267,10 +280,14 @@ function insideTarget(realTarget, dir) {
  * Copies the assets into target, renamed and named. Writes nothing when the preflight finds a
  * problem, or when a destination exists and overwrite is false; returns what it found instead.
  * The preflight is a check, not a lock, so each write re-checks: a directory that now
- * resolves outside the target stops the copy, and without overwrite a file that has appeared
- * since is left alone and reported as a clash. `beforeWrite` is a seam for tests.
+ * resolves outside the target stops the copy, a destination that is now anything but a
+ * regular file stops it (in either mode: --overwrite replaces regular files only), and
+ * without overwrite a regular file that has appeared since is left alone and reported as a
+ * clash. Each file is published once, in its final form: with `pnpmVersion`, package.json
+ * already carries it as `packageManager`; without (--no-install), it keeps the template's pin.
+ * `beforeWrite` is a seam for tests, called once before each publish.
  */
-function copyAssets(target, name, overwrite, beforeWrite = () => {}) {
+function copyAssets(target, name, overwrite, { beforeWrite = () => {}, pnpmVersion } = {}) {
   const files = listAssets().map((rel) => [rel, path.join(target, ...destination(rel).split('/'))]);
   const { problems, clashes } = preflight(target, files);
   if (problems.length > 0) return { problems, clashes: [] };
@@ -286,15 +303,19 @@ function copyAssets(target, name, overwrite, beforeWrite = () => {}) {
     if (!insideTarget(realTarget, path.dirname(to))) {
       return { problems: [`${path.dirname(to)} resolves outside ${target}; stopped`], clashes: [], written };
     }
-    const text = withName(fs.readFileSync(path.join(ASSETS, ...rel.split('/')), 'utf8'), name);
+    const named = withName(fs.readFileSync(path.join(ASSETS, ...rel.split('/')), 'utf8'), name);
+    const text = rel === 'package.json' && pnpmVersion !== undefined ? withPackageManager(named, pnpmVersion) : named;
+    const notRegular = { problems: [`${to} exists and is not a regular file; stopped`], clashes: [], written };
     if (overwrite) {
-      writeReplacing(to, text);
+      const existing = fs.lstatSync(to, { throwIfNoEntry: false });
+      if (existing !== undefined && !existing.isFile()) return notRegular;
+      writeReplacing(to, text, existing);
     } else {
       try {
         writeNew(to, text);
       } catch (error) {
-        if (error.code === 'EEXIST') return { problems: [], clashes: [to], written };
-        throw error;
+        if (error.code !== 'EEXIST') throw error;
+        return kindAt(to) === 'file' ? { problems: [], clashes: [to], written } : notRegular;
       }
     }
     written += 1;
@@ -402,7 +423,11 @@ function main(argv) {
     process.stderr.write(`bootstrap: ${pnpm.error}\n`);
     return 1;
   }
-  const { problems, clashes, written } = copyAssets(target, options.name, options.overwrite);
+  // package.json is published once, already carrying the pnpm that runs this (CI's
+  // pnpm/action-setup reads it); with --no-install it keeps the template's pin.
+  const { problems, clashes, written } = copyAssets(target, options.name, options.overwrite, {
+    pnpmVersion: pnpm?.version,
+  });
   // The preflight stops before any write; a re-check during the copy stops after some.
   const sofar = written === undefined || written === 0 ? 'nothing was written' : `${written} files were written before it stopped`;
   if (problems.length > 0) {
@@ -418,8 +443,6 @@ function main(argv) {
   process.stdout.write(`bootstrap: copied ${written} files into ${target}\n`);
   if (pnpm === undefined) return 0;
 
-  const manifest = path.join(target, 'package.json');
-  writeReplacing(manifest, withPackageManager(fs.readFileSync(manifest, 'utf8'), pnpm.version));
   // no-stubs (git grep) and lefthook both need a repository.
   if (git.init) {
     const status = run('git', ['init'], target);

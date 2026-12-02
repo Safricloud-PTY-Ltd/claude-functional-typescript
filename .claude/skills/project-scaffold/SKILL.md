@@ -69,9 +69,12 @@ package versions (see "Versions" below); copy them as they are, then adjust with
    has appeared there since the check: that file keeps its bytes, the run stops and says how
    many files it had written. With `--overwrite` the staged file is renamed over the old one,
    so another name for the same file (a hard link to a backup outside the target) keeps its
-   bytes, and it takes the old file's permission bits, so a 0600 file stays 0600. Directories
-   are made one level at a time without following links, and a directory that has become a
-   link out of the target stops the run.
+   bytes, and it takes the old file's permission bits, so a 0600 file stays 0600.
+   `--overwrite` replaces regular files only, at write time as at the check: a destination
+   that has become a symlink or anything else stops the run in either mode. Directories are
+   made one level at a time without following links, and a directory that has become a link
+   out of the target stops the run. Each file is written once, in its final form:
+   `package.json` already carries `packageManager`. A failed write removes its temp file.
 
    `--target <dir>` builds elsewhere and `--no-lefthook` leaves lefthook out. `--no-install`
    only copies: it skips the git and pnpm checks, `git init` and every install, and leaves
@@ -473,7 +476,12 @@ zod 4.6.7.
   that appears without `--overwrite` keeps its bytes and is reported; `packages/` turned into
   a junction to another directory stops the copy with nothing written there (a recursive
   mkdir had made `packages/app` through it); a 0600 file overwritten under umask 0002 stays
-  0600 (Linux only; Windows has no such bits).
+  0600 and a 0640 one under umask 0077 stays 0640 (Linux only; Windows has no such bits;
+  only the second fails without the `fchmod`, measured); a destination that becomes a
+  symlink (a junction on Windows) stops the copy in both modes and is left in place; every
+  file is published exactly once, `package.json` with `packageManager` already set; an
+  injected `ENOSPC` while staging, or `EIO` on closing, leaves no temp file and surfaces
+  that error.
 - ESLint, both ways: the barrel rule refused `export type Money = number` in an `index.ts` and
   passed `export type { A } from`, `export type * from`, `export * as c from`,
   `export { d } from` and a comment. A recording fake in `test-support/` passed (the old

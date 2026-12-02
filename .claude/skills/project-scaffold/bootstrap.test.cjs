@@ -242,8 +242,10 @@ test('copyAssets without overwrite leaves a file that appears after the prefligh
   const late = path.join(dir, 'tsconfig.json');
   const original = '{ "late": "these bytes" }\n';
   // The seam runs after the preflight, before each write: the file appears in between.
-  const result = bootstrap.copyAssets(dir, 'demo', false, (to) => {
-    if (to === late) fs.writeFileSync(late, original);
+  const result = bootstrap.copyAssets(dir, 'demo', false, {
+    beforeWrite: (to) => {
+      if (to === late) fs.writeFileSync(late, original);
+    },
   });
   assert.equal(fs.readFileSync(late, 'utf8'), original);
   assert.deepEqual(result.clashes, [late]);
@@ -255,25 +257,106 @@ test('copyAssets writes nothing through a directory that became a link out of th
   const outside = tempDir(t);
   const dir = tempDir(t);
   // packages/ is made into a junction to another directory after the preflight passed.
-  const result = bootstrap.copyAssets(dir, 'demo', true, (to) => {
-    const packages = path.join(dir, 'packages');
-    if (to.startsWith(packages) && !fs.existsSync(packages)) fs.symlinkSync(outside, packages, 'junction');
+  const result = bootstrap.copyAssets(dir, 'demo', true, {
+    beforeWrite: (to) => {
+      const packages = path.join(dir, 'packages');
+      if (to.startsWith(packages) && !fs.existsSync(packages)) fs.symlinkSync(outside, packages, 'junction');
+    },
   });
   assert.deepEqual(fs.readdirSync(outside), []);
   assert.match(result.problems.join('\n'), /resolves outside/);
 });
 
-test('copyAssets with overwrite keeps a replaced file no broader than it was', { skip: process.platform === 'win32' && 'POSIX file modes' }, (t) => {
+test('copyAssets publishes each file once, package.json with the detected pnpm in it', (t) => {
+  for (const overwrite of [false, true]) {
+    const dir = tempDir(t);
+    const publishes = new Map();
+    const result = bootstrap.copyAssets(dir, 'demo', overwrite, {
+      pnpmVersion: '11.24.0',
+      beforeWrite: (to) => publishes.set(to, (publishes.get(to) ?? 0) + 1),
+    });
+    assert.equal(result.written, bootstrap.listAssets().length);
+    assert.equal(publishes.size, bootstrap.listAssets().length);
+    assert.deepEqual([...new Set(publishes.values())], [1], `overwrite ${overwrite}`);
+    const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    assert.equal(manifest.packageManager, 'pnpm@11.24.0');
+    assert.equal(manifest.name, 'demo');
+  }
+  // Without a pnpm version (--no-install), the template's pin stays.
   const dir = tempDir(t);
-  const secret = path.join(dir, 'package.json');
-  fs.writeFileSync(secret, 'private');
-  fs.chmodSync(secret, 0o600);
-  const previous = process.umask(0o002);
-  t.after(() => process.umask(previous));
-  bootstrap.copyAssets(dir, 'demo', true);
-  assert.equal(fs.statSync(secret).mode & 0o777, 0o600);
-  assert.notEqual(fs.readFileSync(secret, 'utf8'), 'private');
+  bootstrap.copyAssets(dir, 'demo', false);
+  const template = JSON.parse(fs.readFileSync(path.join(ASSETS, 'package.json'), 'utf8')).packageManager;
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).packageManager, template);
 });
+
+test('copyAssets stops on a destination that became a symlink, in either mode', (t) => {
+  for (const overwrite of [false, true]) {
+    const dir = tempDir(t);
+    const outside = tempDir(t);
+    const pointee = path.join(outside, 'kept.json');
+    fs.writeFileSync(pointee, 'outside');
+    const late = path.join(dir, 'tsconfig.json');
+    // Windows refuses a file symlink without a privilege; a junction is the same kind of
+    // non-regular entry and needs none.
+    const link = () =>
+      process.platform === 'win32' ? fs.symlinkSync(outside, late, 'junction') : fs.symlinkSync(pointee, late, 'file');
+    const result = bootstrap.copyAssets(dir, 'demo', overwrite, {
+      beforeWrite: (to) => {
+        if (to === late) link();
+      },
+    });
+    assert.match(result.problems.join('\n'), /tsconfig\.json exists and is not a regular file/, `overwrite ${overwrite}`);
+    assert.ok(fs.lstatSync(late).isSymbolicLink(), `overwrite ${overwrite}: the link was replaced`);
+    assert.equal(fs.readFileSync(pointee, 'utf8'), 'outside');
+    assert.ok(result.written < bootstrap.listAssets().length);
+  }
+});
+
+test('copyAssets removes its temp file when staging fails, and keeps the error', (t) => {
+  const dir = tempDir(t);
+  const real = fs.fchmodSync;
+  // Fail every staged file's chmod, as a full disk would fail the write.
+  fs.fchmodSync = () => {
+    throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+  };
+  t.after(() => {
+    fs.fchmodSync = real;
+  });
+  fs.writeFileSync(path.join(dir, 'package.json'), 'existing');
+  assert.throws(() => bootstrap.copyAssets(dir, 'demo', true), { code: 'ENOSPC' });
+  fs.fchmodSync = real;
+  assert.deepEqual(filesUnder(dir).filter((file) => file.endsWith('.tmp')), []);
+
+  // The same when closing the staged file fails, after a write that worked.
+  const closeDir = tempDir(t);
+  const realClose = fs.closeSync;
+  fs.closeSync = () => {
+    throw Object.assign(new Error('i/o error'), { code: 'EIO' });
+  };
+  t.after(() => {
+    fs.closeSync = realClose;
+  });
+  assert.throws(() => bootstrap.copyAssets(closeDir, 'demo', false), { code: 'EIO' });
+  fs.closeSync = realClose;
+  assert.deepEqual(filesUnder(closeDir).filter((file) => file.endsWith('.tmp')), []);
+});
+
+for (const [mode, umask] of [
+  [0o600, 0o002],
+  [0o640, 0o077],
+]) {
+  test(`copyAssets with overwrite keeps a ${mode.toString(8)} file ${mode.toString(8)} under umask ${umask.toString(8).padStart(3, '0')}`, { skip: process.platform === 'win32' && 'POSIX file modes' }, (t) => {
+    const dir = tempDir(t);
+    const kept = path.join(dir, 'package.json');
+    fs.writeFileSync(kept, 'private');
+    fs.chmodSync(kept, mode);
+    const previous = process.umask(umask);
+    t.after(() => process.umask(previous));
+    bootstrap.copyAssets(dir, 'demo', true);
+    assert.equal(fs.statSync(kept).mode & 0o777, mode);
+    assert.notEqual(fs.readFileSync(kept, 'utf8'), 'private');
+  });
+}
 
 test('copyAssets refuses a destination that is a directory, even with overwrite', (t) => {
   const dir = tempDir(t);
