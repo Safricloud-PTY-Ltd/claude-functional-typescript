@@ -15,7 +15,7 @@ const zlib = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const {
-  browserCandidates, findBrowser, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
+  browserCandidates, findBrowser, pageName, shotsFolder, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 } = require('./render.cjs');
 const { rootPath, PROFILE_PREFIX } = require('./profiles.cjs');
 
@@ -96,6 +96,22 @@ describe('pageName', () => {
     assert.equal(pageName(path.join('work', 'design', 'Option B!.html')), 'Option-B');
     assert.equal(pageName('https://claude.ai/public/artifacts/abc-123'), 'claude-ai-public-artifacts-abc-123');
     assert.equal(pageName('https://example.com/'), 'example-com');
+  });
+});
+
+describe('shotsFolder', () => {
+  test('pages with one file name in two folders get two folders; one page spelled two ways gets one', (t) => {
+    const dir = tempDir(t, 'shots-folder-test-');
+    for (const effort of ['a', 'b']) {
+      fs.mkdirSync(path.join(dir, effort));
+      fs.writeFileSync(path.join(dir, effort, 'option-a.html'), '');
+    }
+    const a = shotsFolder(path.join(dir, 'a', 'option-a.html'));
+    assert.match(a, /^option-a-[0-9a-f]{8}$/);
+    assert.notEqual(a, shotsFolder(path.join(dir, 'b', 'option-a.html')));
+    assert.equal(shotsFolder(path.join(dir, 'b', '..', 'a', 'option-a.html')), a);
+    assert.equal(shotsFolder(pathToFileURL(path.join(dir, 'a', 'option-a.html')).href), a);
+    assert.notEqual(shotsFolder('https://example.com/a'), shotsFolder('https://example.org/a'));
   });
 });
 
@@ -223,9 +239,11 @@ const until = async (check, ms) => {
 // One render at a time: a GitHub windows-latest runner starting a dozen cold Chromes at once
 // had none answer within 30s (CI, 2026-12-02), and a render's own start is not under test.
 describe('a real render', { skip: SKIP, concurrency: false }, () => {
-  test('a browser was found', () => {
+  test('a browser was found', (t) => {
     assert.equal(searchError, undefined);
     assert.notEqual(browser, undefined, NO_BROWSER);
+    // So a CI log says which binary the renders used.
+    t.diagnostic(`browser: ${browser}`);
   });
 
   test('shoots at the exact width and height, in each theme, and reports overflow and page problems', async (t) => {
@@ -273,6 +291,28 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     assert.match(r.stdout, /OVERFLOW-X: page is 470px wide in a 390px viewport; sticking out: div#offscreen \(right 470\)/);
   });
 
+  test('two different pages with the same file name get separate shot folders, and readable shot names', async (t) => {
+    const { dir } = setupPage(t);
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(work);
+    const pages = ['effort-1', 'effort-2'].map((effort) => {
+      fs.mkdirSync(path.join(dir, effort));
+      const page = path.join(dir, effort, 'option-a.html');
+      fs.writeFileSync(page, FIXTURE);
+      return page;
+    });
+    const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir };
+    const shots = [];
+    for (const page of pages) {
+      const r = await render([page, '--widths', '390', '--themes', 'light', '--wait', '0'], { env, cwd: work });
+      assert.equal(r.status, 0, r.stderr);
+      shots.push(r.stdout.split('\n')[0].split('  ')[0]);
+    }
+    assert.notEqual(path.dirname(shots[0]), path.dirname(shots[1]), shots.join(' and '));
+    for (const shot of shots) assert.equal(path.basename(shot), 'option-a-390-light.png');
+    assert.ok(shots.every((shot) => fs.existsSync(shot)));
+  });
+
   test('with no node_modules, shots go to a private folder of this user\'s in the temp folder', async (t) => {
     const { dir, page } = setupPage(t);
     const work = path.join(dir, 'work');
@@ -283,7 +323,9 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const uid = process.getuid?.();
     const shots = path.join(dir, uid === undefined ? 'design-preview.shots' : `design-preview.shots-${uid}`);
     const printed = r.stdout.split('\n')[0].split('  ')[0];
-    assert.equal(path.resolve(printed), path.join(shots, 'fixture', 'fixture-390-light.png'));
+    assert.equal(path.dirname(path.dirname(path.resolve(printed))), shots);
+    assert.match(path.basename(path.dirname(printed)), /^fixture-[0-9a-f]{8}$/);
+    assert.equal(path.basename(printed), 'fixture-390-light.png');
     assert.ok(fs.existsSync(printed));
     if (process.platform !== 'win32') assert.equal(fs.statSync(shots).mode & 0o077, 0);
   });
@@ -399,6 +441,8 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const r = await render([page, '--widths', '390', '--themes', 'light', '--out', out, '--wait', '100']);
     assert.equal(r.status, 0, r.stderr);
     const unsandboxed = process.getuid?.() === 0 || /sandbox is unavailable/.test(r.stderr);
+    // So a CI log says whether this machine needed the sandbox fallback.
+    t.diagnostic(unsandboxed ? 'the browser ran without its sandbox here' : 'the browser ran with its sandbox here');
     if (unsandboxed) {
       assert.equal(requests, 0, 'an unsandboxed browser reached the network');
       assert.match(r.stdout, new RegExp(`request failed: \\S+ ${remote.replace(/[.]/g, '\\.')}`));

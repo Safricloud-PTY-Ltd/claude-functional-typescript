@@ -15,11 +15,14 @@
 //   --wait <ms>           settle time after load and after --eval (default 400)
 //   --timeout <s>         the longest the page's load, an --eval or any other call while
 //                         rendering may take before the run fails (default 30, at most 120).
-//                         The browser's start gets at least 15s whatever this says, and
-//                         closing it takes up to 9s more (3s to quit, 3s more, 3s once killed)
-//   --out <dir>           output folder (default node_modules/.cache/design-preview/<page>/,
+//                         The browser's start gets at least 90s whatever this says (a cold
+//                         first start took 51s), and closing it takes up to 9s more (3s to
+//                         quit, 3s more, 3s once killed)
+//   --out <dir>           output folder (default node_modules/.cache/design-preview/<page>-<hash>/,
 //                         which git ignores; with no node_modules, a folder of this user's
-//                         only in the temp folder, design-preview.shots[-<uid>]/<page>/).
+//                         only in the temp folder, design-preview.shots[-<uid>]/<page>-<hash>/;
+//                         <hash> is 8 hex of the page's real path or URL, so pages with one
+//                         file name in two places never share a folder).
 //                         Not for the designer: its Bash fence refuses --out.
 //   --help                print this and exit
 // At most 12 width-and-theme pairs a run; a width or theme given twice is rendered once.
@@ -49,6 +52,7 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -117,6 +121,24 @@ const pageName = (page) => {
   const url = new URL(page);
   if (url.protocol === 'file:') return slug(path.basename(fileURLToPath(url)).replace(/\.[^.]+$/, ''));
   return slug(`${url.host}${url.pathname}`);
+};
+
+// The folder a page's shots go to by default: its readable name and a short hash of where it
+// really is (a file's real path, or the URL), so two efforts' `option-a.html` never share a
+// folder and one designer never opens the other's shots. The shots keep the readable name.
+const shotsFolder = (page) => {
+  const local = !isUrl(page) || /^file:/i.test(page);
+  const file = local ? path.resolve(isUrl(page) ? fileURLToPath(page) : page) : undefined;
+  let source = local ? file : new URL(page).href;
+  if (local) {
+    try {
+      source = fs.realpathSync.native(file);
+    } catch {
+      // A page that doesn't exist yet keeps its resolved path.
+    }
+    if (process.platform === 'win32') source = source.toLowerCase();
+  }
+  return `${pageName(page)}-${createHash('sha256').update(source).digest('hex').slice(0, 8)}`;
 };
 
 // The DevTools protocol over the browser's pipe: JSON messages ended by a NUL byte, written to
@@ -513,7 +535,7 @@ const main = async (argv) => {
   if (browserPath === undefined) throw new Error(NO_BROWSER);
   const target = isUrl(options.page) ? options.page : pathToFileURL(path.resolve(options.page)).href;
   const base = pageName(options.page);
-  const outDir = path.resolve(options.out ?? path.join(shotsRoot(), base));
+  const outDir = path.resolve(options.out ?? path.join(shotsRoot(), shotsFolder(options.page)));
   fs.mkdirSync(outDir, { recursive: true });
   const root = profileRoot(os.tmpdir());
   if (root !== undefined) sweepProfiles(root, Date.now(), STALE_PROFILE_MS);
@@ -545,7 +567,7 @@ const main = async (argv) => {
 };
 
 module.exports = {
-  browserCandidates, findBrowser, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
+  browserCandidates, findBrowser, pageName, shotsFolder, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 };
 
 if (require.main === module) {

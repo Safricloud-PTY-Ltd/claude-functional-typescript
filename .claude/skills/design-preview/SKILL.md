@@ -34,7 +34,7 @@ themes after it: a page that keeps its state there opens in the state it was lef
 | `--label <name>` | Added to the file names, so shots of different states don't overwrite each other. |
 | `--full` | The whole page as viewport-height tiles (at most 8), not just the first screenful. |
 | `--wait <ms>` | Settle time after load and after `--eval`. Default 400. |
-| `--timeout <s>` | The longest the page's load, an `--eval` or any other call while rendering may take before the run fails. Default 30, at most 120. The browser's start gets at least 15s whatever this says, and closing it takes up to 9s more. |
+| `--timeout <s>` | The longest the page's load, an `--eval` or any other call while rendering may take before the run fails. Default 30, at most 120. The browser's start gets at least 90s whatever this says (a cold first start took 51s), and closing it takes up to 9s more. |
 | `--help` | Prints the options. |
 | `--out <dir>` | Output folder. Not for the designer: its Bash fence refuses it. |
 
@@ -50,15 +50,16 @@ run the script: the hooks allow their Bash no `node`.
 
 ## Where the shots go
 
-`node_modules/.cache/design-preview/<page>/`, under the directory the command runs in, which
-git ignores. Without `node_modules`, a folder only this user can open in the temp folder,
-`design-preview.shots[-<uid>]/<page>/` (made 0700 and refused if it is anyone else's; failing
-that, a fresh folder for the run), so shots of unpublished pages aren't readable by others
-on a shared `/tmp`. `<page>` is the file's
-name, or a URL's host and path. The paths printed by a run are its shots. The folder may also
-hold older shots: of an earlier run with more widths, or of another page with the same file
-name. Two runs of one page at the same time write the same paths unless each has its own
-`--label`, so run them one after another, or label them.
+`node_modules/.cache/design-preview/<page>-<hash>/`, under the directory the command runs
+in, which git ignores. Without `node_modules`, a folder only this user can open in the temp
+folder, `design-preview.shots[-<uid>]/<page>-<hash>/` (made 0700 and refused if it is anyone
+else's; failing that, a fresh folder for the run), so shots of unpublished pages aren't
+readable by others on a shared `/tmp`. `<page>` is the file's name, or a URL's host and
+path, and the shots are named after it. `<hash>` is 8 hex characters of the page's real path
+or its URL, so two efforts' `option-a.html` never share a folder. The paths printed by a run
+are its shots; the folder may also hold older shots of the same page, from an earlier run
+with more widths. Two runs of one page at the same time write the same paths unless each
+has its own `--label`, so run them one after another, or label them.
 
 ## Reading the output
 
@@ -155,7 +156,15 @@ browser fails them, which is how CI runs them. The shell-killed rows of the tabl
   every run of the final script (seven in a row). There, without the sandbox, a local page's
   request to a local server never arrived, and a test that checks it went red when the
   proxy flags were taken out.
-- **Not measured here:** macOS, and Ubuntu with Google Chrome. The browser search covers
-  both (`/Applications` and `~/Applications`; `/opt/google/chrome/chrome` and `PATH`), and
-  the scaffold repository's CI is set up to run the tests on both. Ubuntu's own `chromium-browser` is
-  a snap and is tried last, untested: a snap browser has a private `/tmp`.
+- **Observed in CI** (GitHub-hosted ubuntu-latest, macos-latest and windows-latest, run
+  46954611046, 2026-12-02): every test, the real renders included, passed with
+  `DESIGN_PREVIEW_REQUIRE_BROWSER=1`. Two things in that run went in earlier and are fixed:
+  - macOS left 4 browser processes when a run was killed outright, which led to the
+    watchdog;
+  - windows-latest started a dozen cold browsers at once and none answered within 30s,
+    which led to serial tests and the 90s start.
+- **Still unknown there:** which browser binary each runner used, and whether the Ubuntu
+  runner needed the sandbox fallback. Those logs don't say, and every test passes either
+  way. The suite now prints both (`browser: …`, and "the browser ran with/without its
+  sandbox here"), so later CI logs will. Ubuntu's own `chromium-browser` is a snap, tried
+  last and untested: a snap browser has a private `/tmp`.
