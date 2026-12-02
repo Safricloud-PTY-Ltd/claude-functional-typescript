@@ -46,6 +46,15 @@ describe('profileRoot', () => {
     fs.chmodSync(rootPath(tmp), 0o777);
     assert.equal(profileRoot(tmp), undefined);
   });
+
+  test('declines a folder of ours that others may only read (0755)', { skip: process.platform === 'win32' ? 'POSIX only' : false }, (t) => {
+    const tmp = tempDir(t);
+    fs.mkdirSync(rootPath(tmp));
+    fs.chmodSync(rootPath(tmp), 0o755);
+    assert.equal(profileRoot(tmp), undefined);
+    fs.chmodSync(rootPath(tmp), 0o700);
+    assert.equal(profileRoot(tmp), rootPath(tmp));
+  });
 });
 
 describe('makeProfile and markBrowser', () => {

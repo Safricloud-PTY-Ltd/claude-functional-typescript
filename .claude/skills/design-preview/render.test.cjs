@@ -31,7 +31,8 @@ const run = (args, options = {}) => spawnSync(process.execPath, [SCRIPT, ...args
 // The same, without blocking the event loop, so the render tests run side by side.
 const render = (args, options = {}) =>
   new Promise((resolve) => {
-    const child = spawn(process.execPath, [SCRIPT, ...args], { timeout: 60000, ...options });
+    // Room for a cold browser's start (render.cjs allows it 90s) on top of the render itself.
+    const child = spawn(process.execPath, [SCRIPT, ...args], { timeout: 150000, ...options });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d; });
@@ -219,7 +220,9 @@ const until = async (check, ms) => {
   return check();
 };
 
-describe('a real render', { skip: SKIP, concurrency: true }, () => {
+// One render at a time: a GitHub windows-latest runner starting a dozen cold Chromes at once
+// had none answer within 30s (CI, 2026-12-02), and a render's own start is not under test.
+describe('a real render', { skip: SKIP, concurrency: false }, () => {
   test('a browser was found', () => {
     assert.equal(searchError, undefined);
     assert.notEqual(browser, undefined, NO_BROWSER);
@@ -315,11 +318,12 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
     fs.mkdirSync(path.join(dir, 'design-preview-notes'));
     fs.writeFileSync(path.join(dir, 'design-preview-notes.txt'), 'mine');
     for (const name of ['design-preview-notes', 'design-preview-notes.txt']) fs.utimesSync(path.join(dir, name), old, old);
-    const started = Date.now();
     const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', 'new Promise(() => {})', '--timeout', '2', '--out', out], { env });
     assert.equal(r.status, 1);
+    // The message names the 2s that --timeout set: that is the bound this test is about. The
+    // run's whole time also holds the browser's start (slow on a cold machine) and its close,
+    // so no wall-clock bound is asserted on it.
     assert.match(r.stderr, /render: --eval did not settle: Runtime\.evaluate got no answer within 2s/);
-    assert.ok(Date.now() - started < 20000, `took ${Date.now() - started}ms`);
     assert.equal(browserProcesses(path.basename(dir)), 0);
     assert.deepEqual(fs.readdirSync(rootPath(dir)).filter((n) => n.startsWith(PROFILE_PREFIX)), []);
     assert.ok(fs.existsSync(path.join(dir, 'design-preview-notes')) && fs.existsSync(path.join(dir, 'design-preview-notes.txt')));
@@ -423,21 +427,27 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
       fs.writeFileSync(fake, [
         '#!/bin/sh',
         'for a in "$@"; do case "$a" in --user-data-dir=*) dir="${a#--user-data-dir=}";; esac; done',
+        // Each pid file appears whole (written aside, then renamed), never empty.
         'sleep 300 &',
-        'echo $! > "$dir/helper.pid"',
-        'echo $$ > "$dir/browser.pid"',
+        'echo $! > "$dir/helper.tmp" && mv "$dir/helper.tmp" "$dir/helper.pid"',
+        'echo $$ > "$dir/browser.tmp" && mv "$dir/browser.tmp" "$dir/browser.pid"',
         'exec sleep 301',
       ].join('\n'), { mode: 0o755 });
       const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir, DESIGN_BROWSER: fake };
       const child = spawn(process.execPath, [SCRIPT, page, '--widths', '390', '--themes', 'light', '--out', out], { env, stdio: 'ignore' });
+      // The fake's two pids, or undefined until both are there as positive whole numbers. Only
+      // such a pair is ever signalled: a pid of 0 or below would signal a whole process group,
+      // the test runner's own included (an empty file reads as 0).
+      const isPid = (pid) => Number.isSafeInteger(pid) && pid > 1;
       const pids = () => {
         const root = rootPath(dir);
         const profile = fs.existsSync(root) ? fs.readdirSync(root).find((n) => n.startsWith(PROFILE_PREFIX)) : undefined;
-        const read = (name) => Number(fs.readFileSync(path.join(root, profile, name), 'utf8'));
+        const read = (name) => Number(fs.readFileSync(path.join(root, profile, name), 'utf8').trim());
         try {
-          return profile === undefined ? [] : [read('browser.pid'), read('helper.pid')];
+          const pair = profile === undefined ? [] : [read('browser.pid'), read('helper.pid')];
+          return pair.length === 2 && pair.every(isPid) ? pair : undefined;
         } catch {
-          return [];
+          return undefined;
         }
       };
       const isAlive = (pid) => {
@@ -448,9 +458,9 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
           return error.code === 'EPERM';
         }
       };
-      assert.ok(await until(() => pids().length === 2, 10000), 'the fake browser never started');
-      const started = pids();
-      t.after(() => started.forEach((pid) => { try { process.kill(pid, 'SIGKILL'); } catch {} }));
+      let started;
+      assert.ok(await until(() => (started = pids()) !== undefined, 10000), 'the fake browser never started');
+      t.after(() => started.filter(isPid).forEach((pid) => { try { process.kill(pid, 'SIGKILL'); } catch {} }));
       child.kill('SIGKILL');
       assert.ok(await until(() => !started.some(isAlive), 5000), `still running: ${started.filter(isAlive).join(', ')}`);
     });

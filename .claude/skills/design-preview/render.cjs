@@ -57,7 +57,12 @@ const { parseArgs, isUrl, isLocalPage } = require('./args.cjs');
 const { privateFolder, profileRoot, makeProfile, markBrowser, sweepProfiles } = require('./profiles.cjs');
 
 const STALE_PROFILE_MS = 60 * 60 * 1000;
-const STARTUP_TIMEOUT_MS = 15000;
+// How long a browser may take to answer at all. Not --timeout's business: a cold start on a
+// machine that hasn't run this Chrome yet is slow, 51s once on Windows 11 here and over 30s
+// for every browser in a GitHub windows-latest job (2026-12-02), against 1-3s warm. A browser
+// that crashes or can't start its sandbox exits at once and fails sooner; only one that runs
+// but never answers waits this long.
+const STARTUP_TIMEOUT_MS = 90000;
 const PARENT_POLL_MS = 1000;
 const MAX_TILES = 8;
 const NO_BROWSER = 'no Chrome, Edge or Chromium found; install one, or set DESIGN_BROWSER to its binary';
@@ -217,7 +222,10 @@ const waitForExit = (child, ms) =>
 // process group. Once the run is gone, it kills the whole group and exits; it also exits once
 // the group is gone. A run killed outright can't close its browser, and Chrome on macOS left 4
 // processes running 10s after its pipe closed (CI, 2026-12-02), so this doesn't rely on the pipe.
+// A group id that isn't a positive whole number (process.kill(-0) would be its own group)
+// makes it exit at once without signalling anything.
 const WATCHDOG = `const [run, group] = process.argv.slice(1).map(Number);
+if (!(Number.isSafeInteger(run) && run > 0 && Number.isSafeInteger(group) && group > 1)) process.exit(0);
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const timer = setInterval(() => {
   if (alive(-group) && alive(run)) return;
@@ -240,12 +248,12 @@ const launch = ({ browserPath, timeoutMs, root }, extraArgs) => {
     '--disable-dev-shm-usage', '--disable-crash-reporter', ...extraArgs, 'about:blank'];
   const child = spawn(browserPath, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: isPosix });
   if (root !== undefined && child.pid !== undefined) markBrowser(profile, child.pid);
-  if (isPosix && child.pid !== undefined) {
+  if (isPosix && child.pid > 1) {
     spawn(process.execPath, ['-e', WATCHDOG, String(process.pid), String(child.pid)], { detached: true, stdio: 'ignore' }).unref();
   }
   const kill = () => {
     try {
-      if (isPosix) process.kill(-child.pid, 'SIGKILL');
+      if (isPosix && child.pid > 1) process.kill(-child.pid, 'SIGKILL');
       else child.kill('SIGKILL');
     } catch {
       // Already gone.
