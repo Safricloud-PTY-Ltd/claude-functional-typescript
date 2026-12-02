@@ -49,9 +49,7 @@ still holds; only the way a brief is dispatched changes.
     brief), a lock left by a process that died (delete it by hand once no `wait` or `resume` is
     running on the brief), or a lock held for a minute by another driver (only one may run).
   - 3: still running (the wrapper or its Codex worker is alive), or not published yet; call
-    `wait` again. The publish grace below is counted from the run directory's last change (a
-    start or resume changes it; a `wait` that only looks doesn't), so repeated short waits reach
-    it, and a resume still holding its lock is never late.
+    `wait` again.
   - 4: the run's process died (its Bash task was killed) with no result. `wait` returns as soon
     as it sees the pid gone. It takes the dead turn's file check against that turn's baseline,
     keeps it in `meta.json` marked as died, writes it to `report.md` and `report-<n>.md`, and
@@ -60,9 +58,14 @@ still holds; only the way a brief is dispatched changes.
     death, it also holds anything that changed since, yours included. A dead turn 0 can be
     resumed only if Codex had started its thread (the id is recovered from the turn's events);
     otherwise start a fresh brief.
-  - 5: the turn was not published within 120 s. Its `start` or `resume` refused (a model or speed
-    not allowed, Codex not found, no thread id, still running) or crashed before publishing it.
-    Read that Bash task's output.
+  - 4 also, while waiting on turn n: turn n-1 died and no `wait` recorded it. The message gives
+    the `wait <n-1>` command that records it and prints its file check.
+  - 5: the turn was not published within 120 s of the run directory's last change (a `start`'s
+    claim or a `resume`'s handoff; a `wait` that only looks changes nothing), after this `wait`
+    itself watched it pending for at least 10 s, with no live process holding the lock. A `wait`
+    given fewer seconds still watches a pending turn for 10. Its `start` or `resume` refused (a
+    model or speed not allowed, Codex not found, no thread id, still running) or crashed before
+    publishing it. Read that Bash task's output.
   - 6: the turn ended, but no report exists for it.
 
   **One driver per run directory.** One `start` claims it (a second `start` on it is refused:

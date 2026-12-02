@@ -144,30 +144,39 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
 
 // ===== The run directory: a state machine =====
 //
-// Files, their writer, and the order. Every write goes through writeAtomic (a reader sees the
-// old text or the new, never part), and every change to meta.json is made under the run lock
-// with meta.json re-read inside it. The lock backs up the invariant in the header; it is not a
-// licence for two drivers.
+// Files, their writer, and the order. Whole files are written with writeAtomic (temp file, then
+// rename: a reader sees the old text or the new, never part); the two streams are written into
+// .part files and renamed in whole by moveInto. Every change to meta.json is made under the run
+// lock with meta.json re-read inside it. The lock backs up the invariant in the header; it is not
+// a licence for two drivers.
 //
 //   start   claims the directory (a non-recursive mkdir: a second start fails there), then
 //           before.json, prompt.md, then meta.json {turns: 0, pid, audit: [], stubbed}
 //                                                                               -> turn 0 published
-//   resume  under the lock: record a dead turn, recover a lost thread id; then
+//   resume  takes the lock first; under it: record a dead turn, recover a lost thread id; then
 //           before-<n>.json, message-<n>.md, then meta.json {turns: n, pid: its own}
 //                                                                               -> turn n published
-//   run     (in start's or resume's process, after publishing) spawns codex and saves its
-//           workerPid under the lock; codex writes last-<n>.md; then events-<n>.jsonl and
-//           stderr-<n>.log; then under the lock: meta.json (thread id, the turn's file check),
-//           report-<n>.md and report.md, and exit-<n> last                    -> turn n done
+//   run     (in start's or resume's process, after publishing) opens events-<n>.jsonl.part and
+//           stderr-<n>.log.part, spawns codex and saves its workerPid under the lock; the streams
+//           go into the .part files as they arrive and codex writes last-<n>.md; when codex
+//           exits, both .part files are renamed into place, then under the lock: meta.json
+//           (thread id, the turn's file check), report-<n>.md and report.md, and exit-<n> last
+//                                                                               -> turn n done
 //   wait    reads only, except where it records a death, under the lock, as resume does
 //
 // What a reader of turn n sees (wait's turnState):
-//   no meta.json, or meta.json on turn < n   pending: not published yet. Published within the
-//                                             grace (120 s, counted from the run directory's
-//                                             mtime, which a start or resume moves; never late
-//                                             while a live process holds the lock),
-//                                             or wait exits 5: its start or resume refused or
-//                                             crashed
+//   no meta.json, or meta.json on turn < n   pending: not published yet. Late, and wait exits 5
+//                                             (its start or resume refused or crashed), only when
+//                                             all of: the grace (120 s) has passed since the run
+//                                             directory's last change, which a start or resume
+//                                             makes and a looking wait doesn't; this wait has
+//                                             watched it pending for 10 s; no live process holds
+//                                             the lock (a lock older than its 60 s timeout plus
+//                                             the grace doesn't count, against pid reuse); and
+//                                             turn n-1 isn't running. If turn n-1's processes are
+//                                             gone with no exit file and no death recorded, the
+//                                             same 10 s and lock rules hold, then wait exits 4,
+//                                             naming `wait <n-1>` to record that death
 //   meta.json on n, exit-<n>                  done; the reports were written before exit-<n>
 //   meta.json on n, pid or workerPid alive    running
 //   meta.json on n, both gone, no exit-<n>    died: the turn's processes stopped mid-turn; once
@@ -176,8 +185,9 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
 //
 // A crash after any one write leaves a state the same step completes when run again: a resume
 // stopped before its meta.json leaves the previous turn current; a death is recorded once and its
-// reports rewritten on every later sighting. A crash inside the lock leaves the lock behind, and
-// the next wait or resume refuses with its path until it is deleted by hand.
+// reports rewritten on every later sighting. A crash inside the lock leaves the lock behind: the
+// next resume, or a wait that would record a death, refuses with its path until it is deleted by
+// hand; a wait on a pending turn takes no lock, and reports 5 once the lock is too old to count.
 
 // Runs codex, then publishes the turn (see the state machine above). The worker's pid is saved as
 // soon as it exists: killing only this wrapper can leave Codex running (on Linux it keeps going,
@@ -571,7 +581,11 @@ function turnState(outdir, want) {
   const { meta, done, died } = runState(outdir);
   refuseOldRun(meta);
   const n = want ?? meta.turns;
-  if (meta.turns < n) return { meta, n, status: 'pending' };
+  // For a pending turn, how the turn before it stands, when meta.json is on that one: done, its
+  // death recorded, died with nothing recorded yet, or running.
+  const recorded = meta.audit.some((t) => t.turn === meta.turns && t.died);
+  const previous = done ? 'done' : recorded ? 'recorded' : died ? 'died' : 'running';
+  if (meta.turns < n) return { meta, n, status: 'pending', previous: meta.turns === n - 1 ? previous : undefined };
   if (meta.turns > n) return { meta, n, over: true, status: meta.audit.some((t) => t.turn === n && t.died) ? 'died' : 'done' };
   return { meta, n, status: done ? 'done' : died ? 'died' : 'running' };
 }
@@ -591,18 +605,27 @@ const publishGraceMs = () => 1000 * Number(process.env.CODEX_SUBAGENT_PUBLISH_GR
 // start or resume adds a file there (the lock, a handoff file) and never when a wait only looks;
 // from the waiter's own start if the directory doesn't exist (its start refused before claiming
 // it, and that start's own Bash task says why). While turn n-1 is still running, there is no grace.
-function graceEnd(outdir, { n, meta }, started) {
-  const previousRunning = n > 0 && meta && meta.turns === n - 1
-    && !fs.existsSync(path.join(outdir, `exit-${n - 1}`)) && !meta.audit.some((t) => t.turn === n - 1 && t.died);
-  if (previousRunning) return Infinity;
+function graceEnd(outdir, { previous }, started) {
+  if (previous === 'running') return Infinity;
   let anchor;
   try { anchor = fs.statSync(outdir).mtimeMs; } catch { anchor = started; }
   return anchor + publishGraceMs();
 }
 
-// Whether a live process holds the run lock: a start or resume is at work, so nothing is late.
+// How long a wait must itself watch a turn pending before calling it late: longer than a cold
+// start of the resume it races (Defender, or a box busy with tests). The variable is for the tests.
+const minWatchMs = () => 1000 * Number(process.env.CODEX_SUBAGENT_MIN_WATCH_SECONDS || 10);
+
+// Whether a live process holds the run lock: a start or resume is at work, so nothing is late. A
+// lock older than its 60 s timeout plus the grace doesn't count (its pid may have been reused);
+// for lateness only: such a lock is still never taken over.
 const lockLive = (outdir) => {
-  try { const pid = Number(read(path.join(outdir, 'lock'))); return pid > 0 && alive(pid); } catch { return false; }
+  const file = path.join(outdir, 'lock');
+  try {
+    if (Date.now() - fs.statSync(file).mtimeMs > 60000 + publishGraceMs()) return false;
+    const pid = Number(read(file));
+    return pid > 0 && alive(pid);
+  } catch { return false; }
 };
 
 // Exit codes: 0 the turn is done (its report printed); 2 refused (a run from the wrapper before
@@ -614,15 +637,22 @@ const lockLive = (outdir) => {
 function wait(outdir, seconds, want) {
   const started = Date.now();
   const deadline = started + seconds * 1000;
-  // Late only from the second look on: a resume started just before this wait has had a second to
-  // take its lock, which marks the directory.
-  let looks = 1;
-  const late = (state) => looks >= 2 && state.status === 'pending' && !lockLive(outdir) && Date.now() >= graceEnd(outdir, state, started);
+  // A pending turn is watched for at least the minimum, whatever `seconds` says, so that a wait
+  // can always reach exit 5.
+  const until = (state) => (state.status === 'pending' ? Math.max(deadline, started + minWatchMs()) : deadline);
+  const watched = () => Date.now() - started >= minWatchMs() && !lockLive(outdir);
+  const late = (state) => state.status === 'pending' && watched() && Date.now() >= graceEnd(outdir, state, started);
+  // Turn n-1 died and nothing recorded it, and no resume (which would record it) is at work.
+  const previousDied = (state) => state.status === 'pending' && state.previous === 'died' && watched();
   let state = turnState(outdir, want);
-  while (Date.now() < deadline && (state.status === 'running' || (state.status === 'pending' && !late(state)))) {
+  while (Date.now() < until(state) && !previousDied(state) && (state.status === 'running' || (state.status === 'pending' && !late(state)))) {
     sleep(1000);
     state = turnState(outdir, want);
-    looks += 1;
+  }
+  if (previousDied(state)) {
+    process.stdout.write(`${state.meta.briefId}: turn ${state.n - 1} died before turn ${state.n} was published (its processes are gone, with no exit file). Record it and read its file check with: ${waitCommand(outdir, state.n - 1)}\n`);
+    process.exitCode = 4;
+    return;
   }
   // A death is recorded under the run lock, with the turn re-read there: the turn may have been
   // recorded and moved on by a resume while this wait was looking.

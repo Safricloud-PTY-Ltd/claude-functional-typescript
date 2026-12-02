@@ -558,7 +558,7 @@ test("a turn that died after saving its events is published with them: Codex's e
 
 // ---- round 6: publishing, the run lock, reports per turn, the thread id, the printed command ----
 
-const GRACE = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '1' };
+const GRACE = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '1', CODEX_SUBAGENT_MIN_WATCH_SECONDS: '1' };
 const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const spawnWait = (args, env) => {
   const { spawn } = require('node:child_process');
@@ -651,7 +651,7 @@ test('a death recorded for the current turn is final, even when its pid is alive
 const backdate = (p) => { const old = new Date(Date.now() - 3600 * 1000); fs.utimesSync(p, old, old); };
 
 test('a turn whose previous one ended long ago is not late while a resume holds the lock; with no lock and an old directory it is', (t) => {
-  const grace = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '2' };
+  const grace = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '2', CODEX_SUBAGENT_MIN_WATCH_SECONDS: '1' };
   const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
   backdate(path.join(run, 'exit-0'));
   fs.writeFileSync(path.join(run, 'lock'), String(process.pid));
@@ -662,6 +662,35 @@ test('a turn whose previous one ended long ago is not late while a resume holds 
   backdate(run);
   const abandoned = cli(['wait', run, '1', '1'], { ...env, ...grace });
   assert.equal(abandoned.status, 5, abandoned.stdout);
+});
+
+test('a wait calls a pending turn late only after watching it for the minimum itself, even with 0 seconds', (t) => {
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
+  backdate(run);
+  const began = Date.now();
+  const w = cli(['wait', run, '0', '1'], { ...env, CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '1', CODEX_SUBAGENT_MIN_WATCH_SECONDS: '3' });
+  assert.equal(w.status, 5, w.stdout);
+  assert.ok(Date.now() - began >= 3000, `exit 5 after only ${Date.now() - began} ms`);
+});
+
+test("a lock whose pid is alive but which is older than its timeout plus the grace doesn't hold off lateness (pid reuse)", (t) => {
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
+  fs.writeFileSync(path.join(run, 'lock'), String(process.pid));
+  backdate(path.join(run, 'lock'));
+  backdate(run);
+  const w = cli(['wait', run, '1', '1'], { ...env, CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '2', CODEX_SUBAGENT_MIN_WATCH_SECONDS: '1' });
+  assert.equal(w.status, 5, w.stdout);
+  assert.ok(fs.existsSync(path.join(run, 'lock')), 'wait never touches the lock');
+});
+
+test('waiting on turn n after turn n-1 died unrecorded exits 4 and names the wait that records it', (t) => {
+  const audit = [{ turn: 0, lines: [] }];
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', turns: 1, pid: deadPid(), audit });
+  fs.rmSync(path.join(run, 'exit-1'));
+  const w = cli(['wait', run, '30', '2'], { ...env, CODEX_SUBAGENT_MIN_WATCH_SECONDS: '1' });
+  assert.equal(w.status, 4, w.stdout);
+  assert.match(w.stdout, /turn 1 died before turn 2 was published[^]*wait '[^']+' 540 1/);
+  assert.deepEqual(JSON.parse(readRun(run, 'meta.json')).audit, audit);
 });
 
 test('an exited worker its parent has not reaped (a zombie) counts as gone', { skip: process.platform !== 'linux' && 'zombies are read from /proc on Linux' }, async (t) => {
@@ -730,7 +759,7 @@ test('a long report reaches a slow reader whole on every exit code: wait sets it
 
 test('the publish grace is counted from disk, so short waits cross it as one long one would', async (t) => {
   const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
-  const grace = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '2' };
+  const grace = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '2', CODEX_SUBAGENT_MIN_WATCH_SECONDS: '1' };
   const first = cli(['wait', run, '1', '1'], { ...env, ...grace });
   assert.equal(first.status, 3, first.stdout);
   await sleepMs(2500);
