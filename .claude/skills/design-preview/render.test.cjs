@@ -249,13 +249,40 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
 
   test('--eval puts the page in a state, --label names it, and --full tiles a tall page', async (t) => {
     const { page, out } = setupPage(t);
-    const state = "document.querySelector('#wide').remove(); document.body.style.cssText = 'background: rgb(0, 255, 0); height: 2000px'";
+    // One colour per viewport-height band (844px at 390 wide), so each tile shows its own band.
+    const bands = [[255, 0, 0], [0, 255, 0], [0, 0, 255]];
+    const gradient = bands.map((rgb, i) => `rgb(${rgb.join(', ')}) ${i * 844}px ${(i + 1) * 844}px`).join(', ');
+    const state = `document.querySelector('#wide').remove(); document.body.style.cssText = 'background: linear-gradient(${gradient}); height: 2000px'`;
     const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', state, '--label', 'tall', '--full', '--out', out, '--wait', '0']);
     assert.equal(r.status, 0, r.stderr);
     const tiles = fs.readdirSync(out).sort();
     assert.deepEqual(tiles, ['fixture-tall-390-light-part1of3.png', 'fixture-tall-390-light-part2of3.png', 'fixture-tall-390-light-part3of3.png']);
-    assertColour(readPng(path.join(out, tiles[0])).topLeft, [0, 255, 0], 'tile 1');
+    tiles.forEach((tile, i) => assertColour(readPng(path.join(out, tile)).topLeft, bands[i], `tile ${i + 1}`));
     assert.doesNotMatch(r.stdout, /OVERFLOW-X/);
+  });
+
+  test('names an element that sits wholly past the right edge as what makes the page scroll sideways', async (t) => {
+    const { page, out } = setupPage(t);
+    fs.writeFileSync(page, FIXTURE.replace('<p>Fixture page.</p>', '<div id="offscreen" style="position:absolute; left:420px; top:0; width:50px; height:20px"></div>')
+      .replace(/<div id="wide"[^>]*>wide<\/div>/, ''));
+    const r = await render([page, '--widths', '390', '--themes', 'light', '--out', out, '--wait', '0']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /OVERFLOW-X: page is 470px wide in a 390px viewport; sticking out: div#offscreen \(right 470\)/);
+  });
+
+  test('with no node_modules, shots go to a private folder of this user\'s in the temp folder', async (t) => {
+    const { dir, page } = setupPage(t);
+    const work = path.join(dir, 'work');
+    fs.mkdirSync(work);
+    const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir };
+    const r = await render([page, '--widths', '390', '--themes', 'light', '--wait', '0'], { env, cwd: work });
+    assert.equal(r.status, 0, r.stderr);
+    const uid = process.getuid?.();
+    const shots = path.join(dir, uid === undefined ? 'design-preview.shots' : `design-preview.shots-${uid}`);
+    const printed = r.stdout.split('\n')[0].split('  ')[0];
+    assert.equal(path.resolve(printed), path.join(shots, 'fixture', 'fixture-390-light.png'));
+    assert.ok(fs.existsSync(printed));
+    if (process.platform !== 'win32') assert.equal(fs.statSync(shots).mode & 0o077, 0);
   });
 
   test('notes a page with no viewport meta tag', async (t) => {

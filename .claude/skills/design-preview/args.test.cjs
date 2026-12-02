@@ -4,7 +4,7 @@
 'use strict';
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseArgs, FLAGS, isUrl, isLocalPage } = require('./args.cjs');
+const { parseArgs, FLAGS, MAX_PAIRS, isUrl, isLocalPage } = require('./args.cjs');
 
 const options = (argv) => {
   const parsed = parseArgs(argv);
@@ -39,6 +39,21 @@ describe('parseArgs', () => {
       ok: false, error: '--eval needs a value, not --widths',
     });
     assert.deepEqual(parseArgs(['p.html', '--label', '--full']), { ok: false, error: '--label needs a value, not --full' });
+  });
+
+  test('repeated widths and themes are rendered once, in the order first given', () => {
+    const { widths, themes } = options(['p.html', '--widths', '390,1280,390', '--themes', 'dark,light,dark']);
+    assert.deepEqual(widths, [390, 1280]);
+    assert.deepEqual(themes, ['dark', 'light']);
+  });
+
+  test(`at most ${MAX_PAIRS} width-and-theme pairs, refused before anything runs`, () => {
+    const widths = (n) => Array.from({ length: n }, (_, i) => 320 + i * 10).join(',');
+    assert.equal(parseArgs(['p.html', '--widths', widths(MAX_PAIRS / 2)]).ok, true);
+    assert.equal(parseArgs(['p.html', '--widths', widths(MAX_PAIRS), '--themes', 'light']).ok, true);
+    assert.deepEqual(parseArgs(['p.html', '--widths', widths(MAX_PAIRS / 2 + 1)]), {
+      ok: false, error: `${MAX_PAIRS + 2} width and theme pairs; a run renders at most ${MAX_PAIRS}: split it, or drop a theme`,
+    });
   });
 
   test('a value may start with a single dash', () => {

@@ -13,12 +13,16 @@
 //   --full                capture the whole page as viewport-height tiles (at most 8), not
 //                         only the first screenful
 //   --wait <ms>           settle time after load and after --eval (default 400)
-//   --timeout <s>         the longest the page's load, an --eval or any other browser call
-//                         may take before the run fails (default 30, at most 120)
-//   --out <dir>          output folder (default node_modules/.cache/design-preview/<page>/,
-//                         which git ignores; the system temp dir if there is no node_modules).
+//   --timeout <s>         the longest the page's load, an --eval or any other call while
+//                         rendering may take before the run fails (default 30, at most 120).
+//                         The browser's start gets at least 15s whatever this says, and
+//                         closing it takes up to 9s more (3s to quit, 3s more, 3s once killed)
+//   --out <dir>           output folder (default node_modules/.cache/design-preview/<page>/,
+//                         which git ignores; with no node_modules, a folder of this user's
+//                         only in the temp folder, design-preview.shots[-<uid>]/<page>/).
 //                         Not for the designer: its Bash fence refuses --out.
 //   --help                print this and exit
+// At most 12 width-and-theme pairs a run; a width or theme given twice is rendered once.
 // DESIGN_BROWSER set to a browser binary skips the search (for people and CI; a designer
 // can't set it).
 //
@@ -50,7 +54,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const { parseArgs, isUrl, isLocalPage } = require('./args.cjs');
-const { profileRoot, makeProfile, markBrowser, sweepProfiles } = require('./profiles.cjs');
+const { privateFolder, profileRoot, makeProfile, markBrowser, sweepProfiles } = require('./profiles.cjs');
 
 const STALE_PROFILE_MS = 60 * 60 * 1000;
 const STARTUP_TIMEOUT_MS = 15000;
@@ -89,6 +93,16 @@ const findBrowser = ({ platform = process.platform, env = process.env, home = os
     return env.DESIGN_BROWSER;
   }
   return browserCandidates({ platform, env, home }).find((candidate) => exists(candidate));
+};
+
+// Where shots go unless --out says: node_modules/.cache/design-preview in the folder the
+// command runs in, which git ignores; without node_modules, a private folder of this user's
+// in the temp folder (on a shared /tmp, shots of unpublished pages must not be readable by
+// others, and another user's folder must not be in the way); failing that, a fresh folder for
+// this run alone. The printed paths say which.
+const shotsRoot = () => {
+  if (fs.existsSync('node_modules')) return path.join('node_modules', '.cache', 'design-preview');
+  return privateFolder(os.tmpdir(), 'design-preview.shots') ?? fs.mkdtempSync(path.join(os.tmpdir(), 'design-preview-shots-'));
 };
 
 // The name the shots are filed under: the file's name, or the URL's host and path.
@@ -353,17 +367,21 @@ const watchParent = (onGone) => {
 // the page has a viewport meta tag.
 const MEASURE = `(() => {
   const vw = document.documentElement.clientWidth;
+  const sw = document.documentElement.scrollWidth;
+  // When the page scrolls sideways, an element wholly past the edge can be the cause, so it
+  // counts; otherwise only one crossing the edge does (one wholly past it is just hidden).
+  const overflowing = sw > vw + 1;
   const out = [];
   for (const el of document.querySelectorAll('body *')) {
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
-    if (r.right > vw + 1 && r.left < vw) {
+    if (r.right > vw + 1 && (r.left < vw || overflowing)) {
       const cls = typeof el.className === 'string' && el.className ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.') : '';
       out.push(el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls + ' (right ' + Math.round(r.right) + ')');
     }
   }
   const meta = document.querySelector('meta[name="viewport" i]') !== null;
-  return JSON.stringify({ vw, sw: document.documentElement.scrollWidth, sh: document.documentElement.scrollHeight, out: out.slice(0, 6), more: Math.max(0, out.length - 6), meta });
+  return JSON.stringify({ vw, sw, sh: document.documentElement.scrollHeight, out: out.slice(0, 6), more: Math.max(0, out.length - 6), meta });
 })()`;
 
 // Collects exceptions, console errors and failed requests from the page's events.
@@ -487,8 +505,7 @@ const main = async (argv) => {
   if (browserPath === undefined) throw new Error(NO_BROWSER);
   const target = isUrl(options.page) ? options.page : pathToFileURL(path.resolve(options.page)).href;
   const base = pageName(options.page);
-  const cacheRoot = fs.existsSync('node_modules') ? path.join('node_modules', '.cache') : os.tmpdir();
-  const outDir = path.resolve(options.out ?? path.join(cacheRoot, 'design-preview', base));
+  const outDir = path.resolve(options.out ?? path.join(shotsRoot(), base));
   fs.mkdirSync(outDir, { recursive: true });
   const root = profileRoot(os.tmpdir());
   if (root !== undefined) sweepProfiles(root, Date.now(), STALE_PROFILE_MS);

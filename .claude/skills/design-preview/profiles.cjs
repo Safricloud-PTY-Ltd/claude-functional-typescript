@@ -14,19 +14,22 @@ const ROOT_NAME = 'design-preview.profiles';
 const PROFILE_PREFIX = 'profile-';
 const MARKER = '.design-preview-profile';
 
-// The private folder for this user's profiles under tmp. On POSIX, where /tmp is shared, the
-// name carries the user id and the folder's owner and mode are checked. On Windows the temp
-// folder is the user's own (%TEMP%); one pointed at a shared folder isn't defended against.
-const rootPath = (tmp) => {
+// A private folder of this user's under tmp, named `name`. On POSIX, where /tmp is shared,
+// the name carries the user id and the folder's owner and mode are checked. On Windows the
+// temp folder is the user's own (%TEMP%); one pointed at a shared folder isn't defended
+// against. render.cjs keeps two: the profiles here, and its shots when there's no
+// node_modules to put them in.
+const privatePath = (tmp, name) => {
   const uid = process.getuid?.();
-  return path.join(tmp, uid === undefined ? ROOT_NAME : `${ROOT_NAME}-${uid}`);
+  return path.join(tmp, uid === undefined ? name : `${name}-${uid}`);
 };
+const rootPath = (tmp) => privatePath(tmp, ROOT_NAME);
 
 // Makes the private folder if it isn't there, and returns it; undefined when the name is
-// taken by something that isn't a folder of ours (a file, a symlink, another user's folder,
-// or one others may write to), so the caller works without it rather than in it.
-const profileRoot = (tmp) => {
-  const root = rootPath(tmp);
+// taken by something that isn't a folder of ours alone (a file, a symlink, another user's
+// folder, or one others may read or write), so the caller works without it rather than in it.
+const privateFolder = (tmp, name) => {
+  const root = privatePath(tmp, name);
   try {
     fs.mkdirSync(root, { mode: 0o700 });
   } catch (error) {
@@ -40,9 +43,10 @@ const profileRoot = (tmp) => {
   }
   if (!stat.isDirectory()) return undefined;
   const uid = process.getuid?.();
-  if (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o022) !== 0)) return undefined;
+  if (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o077) !== 0)) return undefined;
   return root;
 };
+const profileRoot = (tmp) => privateFolder(tmp, ROOT_NAME);
 
 const writeMarker = (profile, pids) => fs.writeFileSync(path.join(profile, MARKER), JSON.stringify(pids));
 
@@ -102,4 +106,4 @@ const sweepProfiles = (root, now, maxAgeMs, alive = isAlive) => {
   }).length;
 };
 
-module.exports = { rootPath, profileRoot, makeProfile, markBrowser, sweepProfiles, PROFILE_PREFIX, MARKER };
+module.exports = { privatePath, privateFolder, rootPath, profileRoot, makeProfile, markBrowser, sweepProfiles, PROFILE_PREFIX, MARKER };

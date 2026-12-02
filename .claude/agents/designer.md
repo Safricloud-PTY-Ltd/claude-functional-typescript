@@ -152,8 +152,8 @@ node .claude/skills/design-preview/render.cjs contributions/in-progress/<id>/des
   refused too, so quote any argument that has them; JavaScript in `--eval` that contains `$`
   goes in single quotes. The refusal says what it refused. The hook holds a solo designer too. So `--out`
   and `DESIGN_BROWSER` are not yours, though the skill documents them for other agents: your
-  shots go where the skill says (`node_modules/.cache/design-preview/`, or the temp folder
-  where there is no `node_modules`), never into your folder. Write files with Write and
+  shots go where the skill says (`node_modules/.cache/design-preview/`, or a private folder
+  in the temp folder where there is no `node_modules`), never into your folder. Write files with Write and
   Edit, never through the shell.
 - **If you have no Bash tool** (an edit to this file can take a while to reach new spawns
   in a running session: on 2026-12-02 a designer spawned straight after `Bash` was added

@@ -27,14 +27,14 @@ themes after it: a page that keeps its state there opens in the state it was lef
 
 | Option | What it does |
 | :-- | :-- |
-| `--widths 390,1280` | One set of shots per viewport width, 200 to 4000. |
+| `--widths 390,1280` | One set of shots per viewport width, 200 to 4000. At most 12 width-and-theme pairs a run (six widths in both themes); a width or theme given twice is rendered once. |
 | `--height <px>` | Viewport height. Default 844 up to 600px wide, else 800. |
 | `--themes light,dark` | `prefers-color-scheme` values to render. |
 | `--eval "<js>"` | Runs in the page after load, before the shot. Use it to pick a screen or a state in a prototype that has several. JavaScript with a `$` in it goes in single quotes. |
 | `--label <name>` | Added to the file names, so shots of different states don't overwrite each other. |
 | `--full` | The whole page as viewport-height tiles (at most 8), not just the first screenful. |
 | `--wait <ms>` | Settle time after load and after `--eval`. Default 400. |
-| `--timeout <s>` | The longest the page's load, an `--eval` or any other browser call may take before the run fails. Default 30, at most 120. |
+| `--timeout <s>` | The longest the page's load, an `--eval` or any other call while rendering may take before the run fails. Default 30, at most 120. The browser's start gets at least 15s whatever this says, and closing it takes up to 9s more. |
 | `--help` | Prints the options. |
 | `--out <dir>` | Output folder. Not for the designer: its Bash fence refuses it. |
 
@@ -51,7 +51,10 @@ run the script: the hooks allow their Bash no `node`.
 ## Where the shots go
 
 `node_modules/.cache/design-preview/<page>/`, under the directory the command runs in, which
-git ignores; the system temp folder if there is no `node_modules`. `<page>` is the file's
+git ignores. Without `node_modules`, a folder only this user can open in the temp folder,
+`design-preview.shots[-<uid>]/<page>/` (made 0700 and refused if it is anyone else's; failing
+that, a fresh folder for the run), so shots of unpublished pages aren't readable by others
+on a shared `/tmp`. `<page>` is the file's
 name, or a URL's host and path. The paths printed by a run are its shots. The folder may also
 hold older shots: of an earlier run with more widths, or of another page with the same file
 name. Two runs of one page at the same time write the same paths unless each has its own

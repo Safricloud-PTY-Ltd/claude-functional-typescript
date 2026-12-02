@@ -8,6 +8,7 @@
 //     options  { page, widths, height?, themes, eval?, label?, wait, timeout, out?, full, help }
 //     error    one sentence saying what is wrong, for a person or an agent to act on
 //   FLAGS                   every flag, and whether it takes a value (the next word)
+//   MAX_PAIRS               the most width-and-theme pairs one run renders (repeats count once)
 //   isUrl(page)             the page is given as an http:, https: or file: URL
 //   isLocalPage(page)       the page is a file on this machine: a path, or a file: URL
 'use strict';
@@ -26,7 +27,14 @@ const FLAGS = Object.freeze({
   '-h': Object.freeze({ takesValue: false }),
 });
 
+// The most width-and-theme pairs one run renders: each loads the page in a fresh tab, about
+// 0.4s a pair on the machine measured (Windows 11, Chrome 158), and up to --timeout each when
+// a page is slow, times 8 tiles with --full. Twelve covers six widths in both themes and keeps
+// a run well inside a Bash tool call's two minutes; more is a second run.
+const MAX_PAIRS = 12;
+
 const isUrl = (page) => /^(https?|file):/i.test(page);
+const unique = (list) => [...new Set(list)];
 const isLocalPage = (page) => !isUrl(page) || /^file:/i.test(page);
 const isWhole = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
 
@@ -61,8 +69,8 @@ const parseArgs = (argv) => {
   if (error !== undefined) return { ok: false, error };
   const options = {
     page,
-    widths: (values['--widths'] ?? '390,1280').split(',').map(Number),
-    themes: (values['--themes'] ?? 'light,dark').split(','),
+    widths: unique((values['--widths'] ?? '390,1280').split(',').map(Number)),
+    themes: unique((values['--themes'] ?? 'light,dark').split(',')),
     wait: Number(values['--wait'] ?? 400),
     timeout: Number(values['--timeout'] ?? 30),
     full: values['--full'] === true,
@@ -80,7 +88,9 @@ const parseArgs = (argv) => {
   if (!options.themes.every((t) => t === 'light' || t === 'dark')) return fail('--themes takes light and dark, comma-separated');
   if (!isWhole(options.wait, 0, 60000)) return fail('--wait takes whole milliseconds from 0 to 60000');
   if (!isWhole(options.timeout, 1, 120)) return fail('--timeout takes whole seconds from 1 to 120');
+  const pairs = options.widths.length * options.themes.length;
+  if (pairs > MAX_PAIRS) return fail(`${pairs} width and theme pairs; a run renders at most ${MAX_PAIRS}: split it, or drop a theme`);
   return { ok: true, options };
 };
 
-module.exports = { parseArgs, FLAGS, isUrl, isLocalPage };
+module.exports = { parseArgs, FLAGS, MAX_PAIRS, isUrl, isLocalPage };
