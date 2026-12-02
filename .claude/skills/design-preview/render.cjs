@@ -476,7 +476,11 @@ const describeOverflow = (measured) => {
 // it couldn't load, if it is an error page), and whether it is loading, so a navigation an
 // --eval starts is followed to the document the shot will show.
 const openTab = async (cdp) => {
-  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  // A context of its own: cookies and storage that one width and theme leaves can't change
+  // how the next one looks. Downloads are denied per context, so again here.
+  const { browserContextId } = await cdp.send('Target.createBrowserContext');
+  await cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId });
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params, timeoutMs) => cdp.send(method, params, { sessionId, timeoutMs });
   const main = { frameId: undefined, loaderId: undefined, url: undefined, unreachable: undefined, loading: false };
@@ -494,9 +498,10 @@ const openTab = async (cdp) => {
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Network.enable');
-  const close = () => {
+  const close = async () => {
     stop();
-    return cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+    await cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+    await cdp.send('Target.disposeBrowserContext', { browserContextId }).catch(() => {});
   };
   return { send, sessionId, main, close };
 };
@@ -557,14 +562,16 @@ const shootOne = async ({ cdp, tab, documentStatus }, { options, target, base, o
     });
     if (ran.exceptionDetails) throw new Error(`--eval threw: ${ran.exceptionDetails.exception?.description ?? ran.exceptionDetails.text}`);
     await sleep(options.wait);
-    // An --eval may have navigated (a click on a link, a location change): the shot is of the
-    // document the frame shows now, so it must have loaded, and not be an error.
-    await settleMainFrame(tab.main, options.timeout * 1000);
-    if (tab.main.loaderId !== navigation.loaderId) {
-      if (tab.main.unreachable) throw new Error(`--eval left the page at a page that could not be loaded: ${tab.main.unreachable}`);
-      const landed = documentStatus.get(tab.main.loaderId);
-      if (landed >= 400) throw new Error(`--eval left the page at ${tab.main.url}, which answered HTTP ${landed}`);
-    }
+  }
+  // The page itself (a redirect while it settled) or an --eval (a click on a link, a location
+  // change) may have navigated: the shot is of the document the frame shows now, so it must
+  // have loaded, and not be an error. A navigation not yet started by now isn't seen.
+  await settleMainFrame(tab.main, options.timeout * 1000);
+  if (tab.main.loaderId !== navigation.loaderId) {
+    const who = options.eval === undefined ? 'the page went on to' : '--eval left the page at';
+    if (tab.main.unreachable) throw new Error(`${who} a page that could not be loaded: ${tab.main.unreachable}`);
+    const landed = documentStatus.get(tab.main.loaderId);
+    if (landed >= 400) throw new Error(`${who} ${tab.main.url}, which answered HTTP ${landed}`);
   }
   const measured = JSON.parse((await send('Runtime.evaluate', { expression: MEASURE, returnByValue: true })).result.value);
   const pages = Math.max(1, Math.ceil(measured.sh / height));

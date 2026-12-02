@@ -20,10 +20,10 @@ which shows images.
 
 An option's value is the next word (`--widths 390`, not `--widths=390`) and never starts with
 `--`. `args.cjs` holds this grammar, and the designer's Bash fence reads commands with it too.
-Each width and theme is loaded in a fresh tab, so a page whose `--eval` changes the URL's
-`#fragment` loads afresh in every combination. The tabs share one browser profile, though, so
-`localStorage` and cookies that the page or an `--eval` sets can carry into the widths and
-themes after it: a page that keeps its state there opens in the state it was left in.
+Each width and theme is loaded in a fresh tab in a browser context of its own, so every
+combination starts as a first visit: a page whose `--eval` changes the URL's `#fragment`
+loads afresh, and `localStorage` and cookies that one leaves are gone for the next (tested
+with a page that looks different on a second visit).
 
 | Option | What it does |
 | :-- | :-- |
@@ -95,9 +95,18 @@ at the same time write the same paths, so run them one after another.
   included, shows as a failed request, and the shots show the page without it. A page that
   is a URL rather than a local file is refused there, with `render: refused: ...`: pages from
   the network are never rendered unsandboxed.
-- **Exit 1 with `render: <reason>`**: no shot from that run can be trusted. A page that can't
-  be loaded, an HTTP error on the page itself, an `--eval` that throws or never settles, and
-  no browser found all end here, with the reason on stderr.
+- **Exit 1 with `render: <reason>`**: no shot from that run can be trusted. All of these end
+  here, with the reason on stderr:
+  - a page that can't be loaded, or that answers with an HTTP status of 400 or more;
+  - an `--eval` that throws or never settles (`--timeout`);
+  - a navigation, by the page itself while it settles or by an `--eval`, to a page that
+    can't be loaded or that answers 400 or more (`the page went on to …`, `--eval left the
+    page at …`);
+  - a page still loading `--timeout` after its settle;
+  - no browser found.
+
+  The navigation checks see only what has started by the end of `--wait` (after `--eval`
+  when there is one). A page that navigates later is shot as it was.
 
 The numbers find what a glance misses, and a glance finds what the numbers can't: contrast,
 hierarchy, a truncated label, a state that looks wrong. Do both.

@@ -17,7 +17,7 @@ const { pathToFileURL } = require('node:url');
 const {
   browserCandidates, findBrowser, pageName, shotsFolder, shotName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 } = require('./render.cjs');
-const { rootPath, PROFILE_PREFIX } = require('./profiles.cjs');
+const { isAlive, rootPath, PROFILE_PREFIX } = require('./profiles.cjs');
 const { parseArgs, MAX_LABEL } = require('./args.cjs');
 
 const SCRIPT = path.join(__dirname, 'render.cjs');
@@ -246,6 +246,14 @@ const FIXTURE = `<!doctype html>
 // Width, height and the top-left pixel of a PNG. The first pixel of the first row comes out
 // of every PNG filter unchanged (its left and upper neighbours are zero), so it needs no
 // unfiltering.
+// The shot paths a run printed, in order: the first word of each line that is a PNG path. The
+// printed paths are the run's shots, whatever settings (DESIGN_BROWSER among them) added to
+// their names.
+const printedShots = (stdout) => stdout.split('\n').map((line) => line.split('  ')[0])
+  .filter((first) => !first.startsWith(' ') && first.endsWith('.png'));
+// The printed shot at a width and theme.
+const shotAt = (stdout, width, theme) => printedShots(stdout).find((shot) => path.basename(shot).includes(`-${width}-${theme}`));
+
 const readPng = (file) => {
   const png = fs.readFileSync(file);
   assert.equal(png.subarray(1, 4).toString('latin1'), 'PNG', file);
@@ -308,12 +316,13 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const lines = r.stdout.split('\n');
     for (const [width, height] of [[390, 844], [1280, 800]]) {
       for (const [theme, colour] of [['light', LIGHT], ['dark', DARK]]) {
-        const file = path.join(out, `fixture-${width}-${theme}.png`);
+        const file = shotAt(r.stdout, width, theme);
+        assert.ok(file, `no shot printed for ${width} ${theme}`);
+        assert.equal(path.dirname(path.resolve(file)), path.resolve(out));
         const shot = readPng(file);
         assert.deepEqual([shot.width, shot.height], [width, height], file);
         assertColour(shot.topLeft, colour, `${width} ${theme}`);
-        const line = lines.find((l) => l.includes(`fixture-${width}-${theme}.png`));
-        assert.ok(line, `no line for ${width} ${theme}`);
+        const line = lines.find((l) => l.startsWith(file));
         if (width === 390) assert.match(line, /OVERFLOW-X: page is 600px wide in a 390px viewport; sticking out: div#wide\.row\.hero \(right 600\)/);
         else assert.doesNotMatch(line, /OVERFLOW-X|past the right edge/);
       }
@@ -365,7 +374,8 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
       shots.push(r.stdout.split('\n')[0].split('  ')[0]);
     }
     assert.notEqual(path.dirname(shots[0]), path.dirname(shots[1]), shots.join(' and '));
-    for (const shot of shots) assert.equal(path.basename(shot), 'option-a-390-light.png');
+    // Readable; a hash follows only when a setting (DESIGN_BROWSER, say) is not its default.
+    for (const shot of shots) assert.match(path.basename(shot), /^option-a-390-light(-[0-9a-f]{8})?\.png$/);
     assert.ok(shots.every((shot) => fs.existsSync(shot)));
   });
 
@@ -394,7 +404,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const printed = r.stdout.split('\n')[0].split('  ')[0];
     assert.equal(path.dirname(path.dirname(path.resolve(printed))), shots);
     assert.match(path.basename(path.dirname(printed)), /^fixture-[0-9a-f]{8}$/);
-    assert.equal(path.basename(printed), 'fixture-390-light.png');
+    assert.match(path.basename(printed), /^fixture-390-light(-[0-9a-f]{8})?\.png$/);
     assert.ok(fs.existsSync(printed));
     if (process.platform !== 'win32') assert.equal(fs.statSync(shots).mode & 0o077, 0);
   });
@@ -446,7 +456,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const page = `${pathToFileURL(path.join(dir, 'routed.html')).href}#overview`;
     const r = await render([page, '--widths', '390', '--eval', "location.hash = 'details'", '--timeout', '5', '--out', out, '--wait', '0']);
     assert.equal(r.status, 0, r.stderr);
-    const shots = r.stdout.split('\n').map((line) => line.split('  ')[0]).filter((first) => !first.startsWith(' ') && first.endsWith('.png'));
+    const shots = printedShots(r.stdout);
     assert.equal(shots.length, 2, r.stdout);
     for (const [shot, theme] of shots.map((s, i) => [s, ['light', 'dark'][i]])) {
       assert.match(path.basename(shot), new RegExp(`^routed-390-${theme}-[0-9a-f]{8}\\.png$`));
@@ -492,6 +502,39 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     assert.equal(r.status, 1, r.stdout);
     // Without the sandbox the network is off, so there the page can't be loaded at all.
     assert.match(r.stderr, new RegExp(`render: (--eval left the page at ${url.replace(/[.]/g, '\\.')}, which answered HTTP 404|--eval left the page at a page that could not be loaded: ${url.replace(/[.]/g, '\\.')})`));
+  });
+
+  test('a page that sends itself to an HTTP error while it settles fails the run, with no --eval', async (t) => {
+    const { page, out } = setupPage(t);
+    const server = http.createServer((request, response) => {
+      response.writeHead(404, { 'content-type': 'text/html' }).end('<p>not here</p>');
+    });
+    server.on('connection', (socket) => socket.unref());
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    server.unref();
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const url = `http://127.0.0.1:${server.address().port}/missing`;
+    fs.writeFileSync(page, FIXTURE.replace("console.error('fixture-boom');", `setTimeout(() => { location.href = '${url}'; }, 50);`));
+    const r = await render([page, '--widths', '390', '--themes', 'light', '--out', out]);
+    assert.equal(r.status, 1, r.stdout);
+    // Without the sandbox the network is off, so there the page can't be loaded at all.
+    const escaped = url.replace(/[.]/g, '\\.');
+    assert.match(r.stderr, new RegExp(`render: (the page went on to ${escaped}, which answered HTTP 404|the page went on to a page that could not be loaded: ${escaped})`));
+  });
+
+  test('each width and theme starts with empty storage, whatever ran before it', async (t) => {
+    const { page, out } = setupPage(t);
+    // Red on a first visit, blue once it has been here before.
+    const state = "if (localStorage.getItem('seen')) { document.body.style.background = 'rgb(0, 0, 255)'; } else { localStorage.setItem('seen', '1'); document.cookie = 'seen=1'; document.body.style.background = 'rgb(255, 0, 0)'; }";
+    fs.writeFileSync(page, FIXTURE.replace("console.error('fixture-boom');", state));
+    const r = await render([page, '--widths', '390,1280', '--themes', 'light,dark', '--out', out]);
+    assert.equal(r.status, 0, r.stderr);
+    const shots = printedShots(r.stdout);
+    assert.equal(shots.length, 4, r.stdout);
+    for (const shot of shots) assertColour(readPng(shot).topLeft, [255, 0, 0], path.basename(shot));
   });
 
   test('a server that never answers fails the run at --timeout, without a crash', async (t) => {
@@ -587,17 +630,11 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
           return undefined;
         }
       };
-      const isAlive = (pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch (error) {
-          return error.code === 'EPERM';
-        }
-      };
       let started;
       assert.ok(await until(() => (started = pids()) !== undefined, 10000), 'the fake browser never started');
       t.after(() => started.filter(isPid).forEach((pid) => { try { process.kill(pid, 'SIGKILL'); } catch {} }));
+      // Both alive first, so the check after the kill can't pass on a helper that says "gone".
+      assert.ok(started.every(isAlive), `not running before the kill: ${started.filter((pid) => !isAlive(pid)).join(', ')}`);
       child.kill('SIGKILL');
       assert.ok(await until(() => !started.some(isAlive), 5000), `still running: ${started.filter(isAlive).join(', ')}`);
     });
