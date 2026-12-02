@@ -197,7 +197,10 @@ test('#41: a designer runs the render script, quoted --eval included, as a sub-a
     `${render} ${page} --eval "document.querySelector('#screen').click()" --label screen-2`,
     `${render} ${page} --eval 'document.body.dataset.state = "$open"'`,
     `${render} file:///C:/work/design/option-a.html --widths 390`,
-    `${render} "C:\\work\\design\\option-a.html" --label http:x`,
+    // A flag's value that looks like a URL isn't the page.
+    `${render} "C:\\work\\design\\option-a.html" --eval http:x`,
+    `${render} ${page} --label Tab_2-a`,
+    `${render} ${page} --label ${'a'.repeat(100)}`,
     `${render} /c/work/design/option-a.html --eval -1`,
     `${render} --help`,
     `node ./${SCRIPT} ${page}`,
@@ -250,6 +253,8 @@ test('#41: everything else a designer runs is refused, with the reason and the o
     [`${render} ${page} --label --full`, /needs a value/],
     [`${render} ${page} other.html`, /one page at a time/],
     [`${render} ${page} --widths 99999`, /--widths takes whole numbers/],
+    // A label is 1 to 100 letters, digits, - or _, refused rather than rewritten (args.cjs).
+    ...[`--label ''`, `--label 'a b'`, `--label ${'a'.repeat(101)}`, '--label a/b', '--label http:x'].map((l) => [`${render} ${page} ${l}`, /--label takes 1 to 100 letters, digits, - or _/]),
   ];
   for (const [command, pattern] of cases) {
     refused(ask('designer', command), pattern, JSON.stringify(command));
