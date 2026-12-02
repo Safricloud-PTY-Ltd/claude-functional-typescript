@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 // Runs a test-writer or implementor brief on Codex (GPT) instead of a Claude sub-agent.
-// Codex runs outside Claude's hooks, so this script supplies the containment: it records every
-// file's hash before the run and, when the run ends, classifies every changed file against the
-// brief's allowed list, the role's write rules (the path rules implementor.md and test-writer.md
-// state, which guard-writes.sh enforces on a Claude sub-agent) and the live territories. It never
-// reverts anything; the architect decides.
+// Codex runs outside Claude's hooks, so this script supplies the containment: before each turn it
+// hashes every tracked or unignored file (git ls-files -co --exclude-standard; ignored paths such
+// as node_modules/, .env or .claude/settings.local.json are not seen) and, when the turn ends,
+// classifies every changed file against the brief's allowed list, the role's write rules (the
+// path rules implementor.md and test-writer.md state, which guard-writes.sh enforces on a Claude
+// sub-agent) and the live territories. It never reverts anything; the architect decides.
 //
 //   node codex-subagent.cjs start  <test-writer|implementor> <workstream> <brief.md> <allowed.txt> <outdir> [effort]
 //   node codex-subagent.cjs wait   <outdir> [seconds=540]     prints the report when done; exit 3 if still running,
 //                                                             exit 4 if the run's process died without finishing
-//   node codex-subagent.cjs resume <outdir> <message.md>      continues the same Codex session (answers to NEEDS)
+//   node codex-subagent.cjs resume <outdir> <message.md> [added.txt]
+//                                                             continues the same Codex session (answers to NEEDS);
+//                                                             added.txt grants more files from this turn on
 //
 // start and resume block until codex exits; run them with the Bash tool's run_in_background.
 //
-// <allowed.txt>: one repo-relative path per line, the only files the brief may create or edit.
+// <allowed.txt>, [added.txt]: one repo-relative path per line, the files the brief may create or edit.
 // <outdir>: a fresh directory under the scratchpad, one per brief (e.g. .../scratchpad/runtime/codex/I-runtime-3.2/run).
 'use strict';
 const fs = require('node:fs');
@@ -145,9 +148,25 @@ function run(outdir, mode, codexJs) {
   const thread = (r.stdout || '').split('\n').map((l) => { try { return JSON.parse(l); } catch { return undefined; } })
     .find((e) => e && (e.type === 'thread.started' || e.thread_id));
   if (thread && !meta.threadId) meta.threadId = thread.thread_id || thread.id;
+  const territories = territory.load(ROOT);
+  const lines = fileCheck({
+    before: baseline(outdir, n), after: snapshot(), meta, siblings: findSiblings(outdir),
+    holders: (f) => territory.holders(territories, f).map((t) => t.name),
+  });
+  // Each turn's file check is kept, so a resume's report still shows what earlier turns did.
+  meta.audit = [...(meta.audit || []).filter((t) => t.turn !== n), { turn: n, lines }];
   fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
-  fs.writeFileSync(path.join(outdir, 'report.md'), report(outdir, meta, n, r.status, r.stdout || ''));
+  const text = report(outdir, meta, n, r.status, r.stdout || '');
+  fs.writeFileSync(path.join(outdir, `report-${n}.md`), text);
+  fs.writeFileSync(path.join(outdir, 'report.md'), text);
   fs.writeFileSync(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
+}
+
+// The snapshot a turn is judged against: the start's for turn 0, the resume handoff's after that
+// (a run resumed before handoff snapshots existed falls back to the start's).
+function baseline(outdir, n) {
+  const own = path.join(outdir, `before-${n}.json`);
+  return JSON.parse(read(n > 0 && fs.existsSync(own) ? own : path.join(outdir, 'before.json')));
 }
 
 // The other briefs' meta.json files next to this one, so the report can attribute a file to the
@@ -219,23 +238,46 @@ function codexErrors(stdout) {
   return [...counts].map(([text, count]) => (count > 1 ? `${text} (×${count})` : text));
 }
 
-function report(outdir, meta, n, status, stdout) {
-  const before = JSON.parse(read(path.join(outdir, 'before.json')));
-  const after = snapshot();
+// The file check for one turn: every file whose hash differs between the turn's baseline snapshot
+// and `after`, one line each. `holders(file)` names the territories holding a file; `siblings` are
+// the concurrent briefs' metas.
+function fileCheck({ before, after, meta, holders, siblings }) {
   const allowed = new Set(meta.allowed);
-  const territories = territory.load(ROOT);
-  const siblings = findSiblings(outdir);
-  const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])]
-    .filter((f) => before[f] !== after[f]).sort();
-  const lines = changed.map((file) => {
-    const kind = !(file in after) ? 'deleted' : !(file in before) ? 'created' : 'modified';
-    return fileLine({
-      file, kind, allowed, workstream: meta.workstream,
-      refusal: guardRefusal(meta.role, file, kind, { existedBefore: (f) => f in before, stubbed: meta.stubbed }),
-      owners: territory.holders(territories, file).map((t) => t.name),
-      siblingBriefId: siblings.find((s) => s.allowed.includes(file))?.briefId,
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter((f) => before[f] !== after[f]).sort()
+    .map((file) => {
+      const kind = !(file in after) ? 'deleted' : !(file in before) ? 'created' : 'modified';
+      return fileLine({
+        file, kind, allowed, workstream: meta.workstream,
+        refusal: guardRefusal(meta.role, file, kind, { existedBefore: (f) => f in before, stubbed: meta.stubbed }),
+        owners: holders(file),
+        siblingBriefId: siblings.find((s) => s.allowed.includes(file))?.briefId,
+      });
     });
-  });
+}
+
+// A resume's grant: files the architect adds at handoff, typically a helper stub it wrote for a
+// NEEDS. They join the allowed list, and those that carry @stub now join the stubbed ones (an
+// allowed file stubbed at an earlier turn stays: the implementor holds it). Recorded per turn.
+function mergeGrant(meta, grant, hasStub) {
+  if (grant.length === 0) return meta;
+  return {
+    ...meta,
+    allowed: [...new Set([...meta.allowed, ...grant])],
+    stubbed: meta.stubbed && [...new Set([...meta.stubbed, ...grant.filter(hasStub)])],
+    grants: [...(meta.grants || []), { turn: meta.turns, files: grant }],
+  };
+}
+
+// The resume message as Codex gets it: the architect's answer, then the files it may now edit.
+const resumePrompt = (message, grant) => (grant.length === 0 ? message : [
+  message, '', '===== ALLOWED FILES ADDED FOR THIS TURN (you may now also create or edit these) =====', ...grant,
+].join('\n'));
+
+function report(outdir, meta, n, status, stdout) {
+  const audit = meta.audit || [];
+  const lines = audit.find((t) => t.turn === n)?.lines || [];
+  const earlier = audit.filter((t) => t.turn < n).toSorted((p, q) => p.turn - q.turn);
   const errors = codexErrors(stdout);
   const tierDropped = errors.some((e) => /service tier .* will be omitted/i.test(e));
   const speed = meta.tier ? `, ${meta.tier}${tierDropped ? ' (dropped by Codex; see errors)' : ''}` : '';
@@ -245,8 +287,9 @@ function report(outdir, meta, n, status, stdout) {
     `Thread: ${meta.threadId || 'unknown'}`,
     ...(errors.length ? ['', '## Codex errors', ...errors.map((e) => `- ${e}`)] : []),
     '',
-    '## Files changed since the brief started',
+    n === 0 ? '## Files changed since the brief started' : `## Files changed in turn ${n}, since the resume handoff`,
     lines.length ? lines.join('\n') : '- none',
+    ...earlier.flatMap((t) => ['', `## Turn ${t.turn}'s file check (kept)`, t.lines.length ? t.lines.join('\n') : '- none']),
     '',
     '## Codex report',
     fs.existsSync(lastFile) ? read(lastFile) : `(no final message; see ${path.join(outdir, `stderr-${n}.log`)})`,
@@ -282,7 +325,15 @@ function wait(outdir, seconds) {
   process.stdout.write(read(path.join(outdir, 'report.md')) + '\n');
 }
 
-module.exports = { findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, codexErrors };
+// One repo-relative path per line, slashes forward.
+const parseList = (text) => text.split(/\r?\n/).map((s) => s.trim().replace(/\\/g, '/')).filter(Boolean);
+// The guard checks the marker before a write; afterwards an implemented body has dropped it.
+const hasStub = (rel) => { try { return read(path.join(ROOT, rel)).includes('@stub'); } catch { return false; } };
+
+module.exports = {
+  findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
+  resumePrompt, codexErrors,
+};
 
 const [cmd, ...a] = require.main === module ? process.argv.slice(2) : ['--required'];
 if (cmd === '--required') {
@@ -300,24 +351,28 @@ if (cmd === '--required') {
   if (fs.existsSync(path.join(outdir, 'meta.json'))) die(`${outdir} already holds a brief; use a fresh directory or resume`);
   fs.mkdirSync(outdir, { recursive: true });
   const brief = read(briefFile);
-  const allowed = read(allowedFile).split(/\r?\n/).map((s) => s.trim().replace(/\\/g, '/')).filter(Boolean);
+  const allowed = parseList(read(allowedFile));
   const briefId = (brief.match(/Brief\s+([TI]-[\w.-]+)/) || [])[1] || path.basename(outdir);
-  // The guard checks the marker before a write; afterwards an implemented body has dropped it.
-  const stubbed = allowed.filter((f) => { try { return read(path.join(ROOT, f)).includes('@stub'); } catch { return false; } });
+  const stubbed = allowed.filter(hasStub);
   fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify({ briefId, role, workstream, model, effort, tier, allowed, stubbed, turns: 0 }, null, 2));
   fs.writeFileSync(path.join(outdir, 'before.json'), JSON.stringify(snapshot()));
   fs.writeFileSync(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed, readDocs(role)));
   process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}"\n`);
   launch(outdir, 'start', codexJs);
 } else if (cmd === 'resume') {
-  const [outdir, messageFile] = a;
-  const meta = JSON.parse(read(path.join(outdir, 'meta.json')));
-  if (!fs.existsSync(path.join(outdir, `exit-${meta.turns}`)) && !(meta.pid && !alive(meta.pid))) die(`${meta.briefId} is still running`);
-  if (!meta.threadId) die(`${meta.briefId} has no Codex thread id to resume; start a fresh brief`);
-  checkConfig({ ...roleConfig(meta.role), ...meta });
+  const [outdir, messageFile, addedFile] = a;
+  if (!outdir || !messageFile) die('usage: resume <outdir> <message.md> [added.txt]');
+  const saved = JSON.parse(read(path.join(outdir, 'meta.json')));
+  if (!fs.existsSync(path.join(outdir, `exit-${saved.turns}`)) && !(saved.pid && !alive(saved.pid))) die(`${saved.briefId} is still running`);
+  if (!saved.threadId) die(`${saved.briefId} has no Codex thread id to resume; start a fresh brief`);
+  checkConfig({ ...roleConfig(saved.role), ...saved });
   const codexJs = codexOrDie();
-  meta.turns += 1;
-  fs.writeFileSync(path.join(outdir, `message-${meta.turns}.md`), read(messageFile));
+  const added = addedFile ? parseList(read(addedFile)) : [];
+  const meta = mergeGrant({ ...saved, turns: saved.turns + 1 }, added, hasStub);
+  // This turn's baseline: what the architect changed at handoff (a helper stub for a NEEDS, its
+  // tests, a fixed contract) is not the run's doing.
+  fs.writeFileSync(path.join(outdir, `before-${meta.turns}.json`), JSON.stringify(snapshot()));
+  fs.writeFileSync(path.join(outdir, `message-${meta.turns}.md`), resumePrompt(read(messageFile), added));
   fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
   process.stdout.write(`${meta.briefId}: resumed (turn ${meta.turns})\n`);
   launch(outdir, 'resume', codexJs);

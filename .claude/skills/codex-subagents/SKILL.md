@@ -13,9 +13,12 @@ still holds; only the way a brief is dispatched changes.
 ## What is different from a Claude sub-agent
 
 - **No hooks.** Codex runs outside `.claude/hooks/`: no territory write-guard, no file locks, no
-  post-edit typecheck/lint. The wrapper replaces the guard with a **file check**: it hashes every
-  file before the run (and notes which allowed files carry an `@stub` marker) and, when the run
-  ends, lists every changed file as `ok` (in the brief's allowed list), `REFUSED` (in the allowed
+  post-edit typecheck/lint. The wrapper replaces the guard with a **file check**: before each
+  turn it hashes every tracked or unignored file (`git ls-files -co --exclude-standard`), and
+  notes which allowed files carry an `@stub` marker. Ignored paths (`node_modules/`, `.env`,
+  `.claude/settings.local.json`, `.claude/locks/`) are not hashed, so a write there never shows
+  up; check them yourself if a run had reason to touch one. When the turn ends, it lists every
+  changed file as `ok` (in the brief's allowed list), `REFUSED` (in the allowed
   list, but a write the role never makes, deletions included), or `CHECK` with its likely owner.
   It never reverts anything. For an implementor, `REFUSED` applies the role's rule: An
   implementor edits only an existing `.ts` or `.tsx` file under `packages/<pkg>/src/` that
@@ -86,9 +89,18 @@ still holds; only the way a brief is dispatched changes.
    same Codex session so it keeps its context:
 
    ```bash
-   node $W resume "<dir>/run" "<dir>/in/answer-1.md"   # the answer, as text
+   node $W resume "<dir>/run" "<dir>/in/answer-1.md" ["<dir>/in/added-1.txt"]   # the answer, as text
    node $W wait "<dir>/run"
    ```
+
+   For a NEEDS you answer by creating a stub, write the stub (and dispatch and finish its T
+   brief) first, then name the stub in `added-1.txt`, one path per line, to grant it from this
+   turn on. Resume takes a fresh snapshot at that moment, so what you changed at handoff (the
+   stub, its test, a fixed contract) isn't counted as the run's doing. The turn is then judged
+   against that snapshot, with the grant in its allowed list: a granted file that carries
+   `@stub` now is the implementor's to fill, and one it never received is `STRAY` as before.
+   The grant is appended to the message Codex gets. Each turn's file check is kept, and the
+   report shows the earlier ones under their own headings (`report-<n>.md` holds each turn's).
 
 5. **Verify yourself, always**: run the brief's validation commands and, because no hook ran,
    `pnpm exec tsgo --noEmit | grep -F packages/<pkg>/src/<domain>/` and `pnpm exec eslint --max-warnings 0 <paths>`

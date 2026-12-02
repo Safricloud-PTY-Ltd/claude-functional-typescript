@@ -7,9 +7,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const {
-  findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, codexErrors,
+  findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
+  resumePrompt, codexErrors,
 } = require('./codex-subagent.cjs');
+const SCRIPT = path.join(__dirname, 'codex-subagent.cjs');
 
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), 'codex-subagent-test-'));
 const writeMeta = (dir, meta) => {
@@ -248,4 +251,116 @@ test('codexErrors lists each error item, error event and failed turn once, with 
 
 test('codexErrors finds nothing in a clean run', () => {
   assert.deepEqual(codexErrors('{"type":"turn.completed"}\n'), []);
+});
+
+// ---- resuming after a NEEDS ----
+
+const A = `${SRC}/lineTotal.ts`;
+const HELPER = `${SRC}/roundMinor.ts`;
+const IMPLEMENTOR = { role: 'implementor', workstream: 'billing', allowed: [A], stubbed: [A], turns: 0 };
+const check = (before, after, meta) => fileCheck({ before, after, meta, holders: () => ['billing'], siblings: [] });
+
+test("a helper the architect stubs at handoff and grants is the implementor's to edit in the resumed turn", () => {
+  const handoff = { [A]: 'implemented', [HELPER]: 'stub' };
+  const meta = mergeGrant({ ...IMPLEMENTOR, turns: 1 }, [HELPER], (f) => f === HELPER);
+  assert.deepEqual(check(handoff, { ...handoff, [HELPER]: 'body' }, meta), [`- ok      modified ${HELPER}`]);
+});
+
+test('judged against the start snapshot instead, the same helper would read as a file the implementor created', () => {
+  const meta = mergeGrant({ ...IMPLEMENTOR, turns: 1 }, [HELPER], (f) => f === HELPER);
+  assert.match(check({ [A]: 'stub' }, { [A]: 'implemented', [HELPER]: 'body' }, meta)[1], /^- REFUSED created .* never creates files/);
+});
+
+test('an ungranted helper written in the resumed turn is still a CHECK line', () => {
+  const handoff = { [A]: 'implemented', [HELPER]: 'stub' };
+  assert.match(check(handoff, { ...handoff, [HELPER]: 'body' }, { ...IMPLEMENTOR, turns: 1 })[0], /^- CHECK   modified .* STRAY/);
+});
+
+test('a grant joins the allowed list, adds only files that carry @stub now to the stubbed ones, and is recorded by turn', () => {
+  const other = `${SRC}/other.ts`;
+  const meta = mergeGrant({ ...IMPLEMENTOR, turns: 2, grants: [{ turn: 1, files: ['x.ts'] }] }, [HELPER, other, A], (f) => f === HELPER);
+  assert.deepEqual(meta.allowed, [A, HELPER, other]);
+  assert.deepEqual(meta.stubbed, [A, HELPER]);
+  assert.deepEqual(meta.grants, [{ turn: 1, files: ['x.ts'] }, { turn: 2, files: [HELPER, other, A] }]);
+  assert.equal(mergeGrant(IMPLEMENTOR, [], () => true), IMPLEMENTOR);
+});
+
+test('the resume message tells Codex which files it may now edit, and is unchanged without a grant', () => {
+  assert.equal(resumePrompt('Use roundMinor.', []), 'Use roundMinor.');
+  assert.equal(resumePrompt('Use roundMinor.', [HELPER]),
+    `Use roundMinor.\n\n===== ALLOWED FILES ADDED FOR THIS TURN (you may now also create or edit these) =====\n${HELPER}`);
+});
+
+// ---- the CLI, with a fake Codex ----
+
+// The script's own environment minus the machine's Codex settings, plus the given ones.
+const cliEnv = (extra) => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('CODEX_'))), ...extra });
+const cli = (args, env) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: cliEnv(env) });
+
+// A stand-in for codex.js: records its argv and stdin, writes a final message to its -o file and
+// announces a thread, as codex exec --json does.
+const FAKE_CODEX = [
+  "const fs = require('node:fs');",
+  "const argv = process.argv.slice(2);",
+  "fs.writeFileSync(process.env.FAKE_ARGV, JSON.stringify(argv));",
+  "fs.writeFileSync(process.env.FAKE_STDIN, fs.readFileSync(0, 'utf8'));",
+  "fs.writeFileSync(argv[argv.indexOf('-o') + 1], 'I-billing-2.1: done');",
+  "process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 't1' }) + '\\n');",
+].join('\n');
+
+function fakeRun(t, meta) {
+  const dir = scratch();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const run = path.join(dir, 'run');
+  fs.mkdirSync(run);
+  fs.writeFileSync(path.join(dir, 'codex.js'), FAKE_CODEX);
+  if (meta) {
+    fs.writeFileSync(path.join(run, 'meta.json'), JSON.stringify(meta));
+    fs.writeFileSync(path.join(run, 'before.json'), '{}');
+    fs.writeFileSync(path.join(run, `exit-${meta.turns}`), '0');
+  }
+  const file = (name, text) => { fs.writeFileSync(path.join(dir, name), text); return path.join(dir, name); };
+  return { dir, run, file, env: { CODEX_JS: path.join(dir, 'codex.js'), FAKE_ARGV: path.join(dir, 'argv.json'), FAKE_STDIN: path.join(dir, 'stdin.txt') } };
+}
+
+test('start refuses an unknown speed before anything exists', (t) => {
+  const { dir, file, env } = fakeRun(t);
+  const out = path.join(dir, 'fresh-run');
+  const r = cli(['start', 'implementor', 'billing', file('brief.md', 'Brief I-billing-2.1'), file('allowed.txt', A), out], { ...env, CODEX_IMPLEMENTOR_TIER: 'turbo' });
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /speed turbo/);
+  assert.equal(fs.existsSync(out), false);
+  assert.equal(fs.existsSync(env.FAKE_ARGV), false);
+});
+
+// A run keeps the settings it started with, so resume re-checks the saved ones: a speed saved
+// under an older allow-list is refused.
+test('resume refuses a run whose saved speed is unknown, before the turn moves', (t) => {
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: 'turbo', threadId: 't1' });
+  const r = cli(['resume', run, file('answer.md', 'Use roundMinor.')], env);
+  assert.equal(r.status, 2, r.stderr);
+  assert.match(r.stderr, /speed turbo/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(run, 'meta.json'), 'utf8')).turns, 0);
+  assert.deepEqual(fs.readdirSync(run).sort(), ['before.json', 'exit-0', 'meta.json']);
+});
+
+test('resume with a grant snapshots at handoff, tells Codex, and keeps the earlier turn\'s file check', (t) => {
+  const audit = [{ turn: 0, lines: [`- ok      modified ${A}`] }];
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit });
+  const r = cli(['resume', run, file('answer.md', 'Use roundMinor.'), file('added.txt', `${HELPER}\r\n`)], env);
+  assert.equal(r.status, 0, r.stderr);
+  const meta = JSON.parse(fs.readFileSync(path.join(run, 'meta.json'), 'utf8'));
+  assert.equal(meta.turns, 1);
+  assert.deepEqual(meta.allowed, [A, HELPER]);
+  assert.deepEqual(meta.grants, [{ turn: 1, files: [HELPER] }]);
+  assert.ok(fs.existsSync(path.join(run, 'before-1.json')));
+  const argv = JSON.parse(fs.readFileSync(env.FAKE_ARGV, 'utf8'));
+  assert.deepEqual(argv.slice(0, 3), ['exec', 'resume', 't1']);
+  assert.match(fs.readFileSync(env.FAKE_STDIN, 'utf8'), new RegExp(`ADDED FOR THIS TURN[^\\n]*\\n${HELPER}`));
+  const report = fs.readFileSync(path.join(run, 'report.md'), 'utf8');
+  assert.match(report, /## Files changed in turn 1, since the resume handoff/);
+  assert.match(report, new RegExp(`## Turn 0's file check \\(kept\\)\\n- ok      modified ${A}`));
+  assert.match(report, /I-billing-2\.1: done/);
+  assert.equal(fs.readFileSync(path.join(run, 'report-1.md'), 'utf8'), report);
+  assert.deepEqual(meta.audit.map((x) => x.turn), [0, 1]);
 });
