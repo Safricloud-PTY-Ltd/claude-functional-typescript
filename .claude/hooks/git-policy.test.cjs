@@ -111,10 +111,16 @@ test('a short flag that takes a value takes the rest of its cluster: -lworkflow 
     'gh run list -w build', 'gh repo view -bwip', 'gh pr view 3 -Rowner/wiki', 'gh issue view 3 --json title -tw', 'gh issue list -qw',
     'gh auth status -hgithub.com', 'gh auth status -ah tenant.ghe.com',
     // No -w, --web on these: cache list's -k takes a key, run list's -w is --workflow.
-    'gh cache list -kworkflow --limit 1 --json id', 'gh run list -w ci', 'gh secret list -aw']) {
+    'gh cache list -kworkflow --limit 1 --json id', 'gh run list -w ci', 'gh secret list -aw',
+    // After a standalone --, words are search terms; a short flag's value may be its own word.
+    'gh search issues --repo o/r --limit 1 --json number -- -workflow', 'gh search issues x -- --web',
+    'gh issue list -l -w', 'gh issue list -S -w --limit 1']) {
     allowed(ask('architect', command), command);
   }
-  for (const command of ['gh issue list -w', 'gh issue list -wlbug', 'gh issue view 3 -cw', 'gh pr view 3 -cwR o/r', 'gh workflow view ci -yw']) {
+  for (const command of ['gh issue list -w', 'gh issue list -wlbug', 'gh issue view 3 -cw', 'gh pr view 3 -cwR o/r', 'gh workflow view ci -yw',
+    'gh issue list -w -- x', 'gh search issues -w -- term',
+    // The long --web is refused on every read, so one a later gh adds it to can't open a browser.
+    'gh run list --web', 'gh cache list --web', 'gh cache list --web=true', 'gh status --web']) {
     refused(ask('architect', command), /opens a browser/, command);
   }
   for (const command of ['gh auth status -t', 'gh auth status -at', 'gh auth status -ath github.com']) {

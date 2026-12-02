@@ -79,6 +79,8 @@ test('shell writes are refused: no redirection, chaining into an unlisted comman
   refused('pnpm exec vitest run x\rrm y', /control character/);
   refused('cd .. && ls', /inside the project/);
   refused('cd /tmp && ls', /inside the project/);
+  // bash reads these as options: cd - goes to $OLDPWD, a bare cd -P or cd -L to $HOME.
+  for (const command of ['cd - && ls', 'cd -P && ls', 'cd -L && ls', 'cd -P .claude && ls', 'cd -- .. && ls']) refused(command, /inside the project/);
   refused('cd "$(pwd -W)" && sed -i s/a/b/ x.ts', /is not on the list/);
 });
 

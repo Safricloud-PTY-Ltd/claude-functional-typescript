@@ -124,7 +124,8 @@ function workerRefusal(command, tokens, cwd, root) {
     if (head === 'cd') {
       // Canonical, as the designer's script check is: the project directory and the hook's cwd
       // can name one folder differently (an 8.3 name, a symlink such as macOS's /var).
-      if (words.length !== 2 || repoRelative(root, words[1], dir) === null) return why('`cd` takes one folder inside the project');
+      // bash reads a leading - as an option: `cd -` goes to $OLDPWD, a bare `cd -P` to $HOME.
+      if (words.length !== 2 || words[1].startsWith('-') || repoRelative(root, words[1], dir) === null) return why('`cd` takes one folder inside the project');
       dir = path.resolve(dir, fromShell(words[1]));
       continue;
     }

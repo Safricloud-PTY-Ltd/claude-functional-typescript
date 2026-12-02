@@ -192,16 +192,32 @@ function shortFlags(word, values) {
   return (end < 0 ? letters : letters.slice(0, end)).join('');
 }
 
+// The words gh reads as options: up to a standalone `--` (after it, search terms such as
+// `-workflow` are arguments), and without the word a short flag takes as its value when the
+// cluster ends on it (`-l -w` is the label -w). A long option's value is still read as a word,
+// which can only refuse a read, never pass one.
+function optionWords(args, values) {
+  const out = [];
+  for (let k = 0; k < args.length && args[k] !== '--'; k += 1) {
+    const w = args[k];
+    out.push(w);
+    if (/^-[^-]/.test(w) && shortFlags(w, values).length === w.length - 2 && values.includes(w[w.length - 1])) k += 1;
+  }
+  return out;
+}
+
 function readRefusal(words) {
   const path = commandPath(words);
   const name = path.join(' ');
   if (!READS.has(name)) return null;
-  const args = words.slice(path.length);
   const values = valueShorts(name);
-  const sets = (letter, long) => args.some((w) => new RegExp(`^--${long}(=|$)`).test(w) || shortFlags(w, values).includes(letter));
-  // --web opens a browser on the owner's screen, on the reads that define it.
-  if (WEB.has(name) && sets('w', 'web')) return `\`gh ${name}\` with --web (or -w) opens a browser; read the output instead.`;
-  if (name === 'auth status' && sets('t', 'show-token')) return '`gh auth status --show-token` prints the token into the transcript.';
+  const options = optionWords(words.slice(path.length), values);
+  const short = (letter) => options.some((w) => shortFlags(w, values).includes(letter));
+  const long = (flag) => options.some((w) => new RegExp(`^--${flag}(=|$)`).test(w));
+  // --web opens a browser on the owner's screen. The long form is refused on every read (one a
+  // later gh adds it to would open a browser unnoticed); -w only where it is --web.
+  if (long('web') || (WEB.has(name) && short('w'))) return `\`gh ${name}\` with --web (or -w) opens a browser; read the output instead.`;
+  if (name === 'auth status' && (long('show-token') || short('t'))) return '`gh auth status --show-token` prints the token into the transcript.';
   return '';
 }
 
