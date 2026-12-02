@@ -41,7 +41,9 @@ still holds; only the way a brief is dispatched changes.
   real brief with no window (2026-10-28). `wait` blocks up to nine minutes per call and can be
   called again; exit 3 means still
   running, exit 4 means the run's process died (its Bash task was killed) with no result, so
-  start a fresh brief or resume it.
+  start a fresh brief or resume it. A resume first takes the dead turn's file check, against
+  that turn's baseline, and keeps it marked as died. Taken that late, it also holds anything you
+  changed since, so read it with that in mind.
 
 ## Dispatching a brief
 

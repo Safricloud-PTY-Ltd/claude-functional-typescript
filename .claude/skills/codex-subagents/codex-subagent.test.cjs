@@ -10,7 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
   findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
-  resumePrompt, codexErrors,
+  resumePrompt, withDeadTurn, codexErrors,
 } = require('./codex-subagent.cjs');
 const SCRIPT = path.join(__dirname, 'codex-subagent.cjs');
 
@@ -363,4 +363,46 @@ test('resume with a grant snapshots at handoff, tells Codex, and keeps the earli
   assert.match(report, /I-billing-2\.1: done/);
   assert.equal(fs.readFileSync(path.join(run, 'report-1.md'), 'utf8'), report);
   assert.deepEqual(meta.audit.map((x) => x.turn), [0, 1]);
+});
+
+test('withDeadTurn records the current turn as died, replacing any entry for it and keeping the rest', () => {
+  const meta = { ...IMPLEMENTOR, turns: 2, audit: [{ turn: 1, lines: ['a'] }, { turn: 2, lines: ['stale'] }] };
+  assert.deepEqual(withDeadTurn(meta, ['b']).audit, [{ turn: 1, lines: ['a'] }, { turn: 2, lines: ['b'], died: true }]);
+  assert.deepEqual(withDeadTurn({ ...IMPLEMENTOR }, []).audit, [{ turn: 0, lines: [], died: true }]);
+});
+
+// A turn whose process was killed writes no exit file and no file check. The next resume must take
+// that check before its handoff snapshot, or the dead turn's writes vanish from every report.
+test("a turn that died keeps its file check through later resumes", (t) => {
+  const changed = '.claude/skills/codex-subagents/SKILL.md';
+  const audit = [{ turn: 0, lines: [] }];
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit });
+  const meta = () => JSON.parse(fs.readFileSync(path.join(run, 'meta.json'), 'utf8'));
+  const resume = (n) => cli(['resume', run, file(`answer-${n}.md`, `answer ${n}`)], env);
+
+  // Turn 1 completes: nothing is marked as died.
+  assert.equal(resume(1).status, 0);
+  assert.deepEqual(meta().audit.map((x) => [x.turn, Boolean(x.died)]), [[0, false], [1, false]]);
+
+  // Turn 2 is killed mid-turn after changing a file: its baseline holds the file's old hash, and
+  // its pid is gone with no exit-2.
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  const baseline = JSON.parse(fs.readFileSync(path.join(run, 'before-1.json'), 'utf8'));
+  fs.writeFileSync(path.join(run, 'before-2.json'), JSON.stringify({ ...baseline, [changed]: 'hash before turn 2' }));
+  fs.writeFileSync(path.join(run, 'meta.json'), JSON.stringify({ ...meta(), turns: 2, pid: dead }));
+  const r3 = resume(3);
+  assert.equal(r3.status, 0, r3.stderr);
+  const died = meta().audit.find((x) => x.turn === 2);
+  assert.equal(died.died, true);
+  assert.ok(died.lines.some((l) => l.includes(`modified ${changed}`)), died.lines.join('\n'));
+  assert.equal(meta().audit.find((x) => x.turn === 3).lines.some((l) => l.includes(changed)), false);
+
+  // Turn 4 leaves the file alone: the change still shows, under turn 2, marked as died.
+  assert.equal(resume(4).status, 0);
+  const report = fs.readFileSync(path.join(run, 'report.md'), 'utf8');
+  const section = report.split('\n## ').find((s) => s.startsWith("Turn 2's file check"));
+  assert.ok(section, report);
+  assert.match(section, /the turn died/);
+  assert.match(section, new RegExp(`modified ${changed.replace(/\./g, '\\.')}`));
+  assert.equal(report.split('\n## ').find((s) => s.startsWith('Files changed in turn 4')).includes(changed), false);
 });

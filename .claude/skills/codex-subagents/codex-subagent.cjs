@@ -148,19 +148,30 @@ function run(outdir, mode, codexJs) {
   const thread = (r.stdout || '').split('\n').map((l) => { try { return JSON.parse(l); } catch { return undefined; } })
     .find((e) => e && (e.type === 'thread.started' || e.thread_id));
   if (thread && !meta.threadId) meta.threadId = thread.thread_id || thread.id;
-  const territories = territory.load(ROOT);
-  const lines = fileCheck({
-    before: baseline(outdir, n), after: snapshot(), meta, siblings: findSiblings(outdir),
-    holders: (f) => territory.holders(territories, f).map((t) => t.name),
-  });
   // Each turn's file check is kept, so a resume's report still shows what earlier turns did.
-  meta.audit = [...(meta.audit || []).filter((t) => t.turn !== n), { turn: n, lines }];
+  meta.audit = [...(meta.audit || []).filter((t) => t.turn !== n), { turn: n, lines: checkTurn(outdir, meta, n) }];
   fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
   const text = report(outdir, meta, n, r.status, r.stdout || '');
   fs.writeFileSync(path.join(outdir, `report-${n}.md`), text);
   fs.writeFileSync(path.join(outdir, 'report.md'), text);
   fs.writeFileSync(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
 }
+
+// Turn n's file check, against its baseline and the tree as it is now.
+function checkTurn(outdir, meta, n) {
+  const territories = territory.load(ROOT);
+  return fileCheck({
+    before: baseline(outdir, n), after: snapshot(), meta, siblings: findSiblings(outdir),
+    holders: (f) => territory.holders(territories, f).map((t) => t.name),
+  });
+}
+
+// A turn whose process died (its Bash task killed) wrote no file check. Resume takes it before
+// its own handoff snapshot, which would otherwise hide that turn's writes from every later
+// report. Taken late, it can also hold what the architect changed since; the mark says so.
+const withDeadTurn = (meta, lines) => ({
+  ...meta, audit: [...(meta.audit || []).filter((t) => t.turn !== meta.turns), { turn: meta.turns, lines, died: true }],
+});
 
 // The snapshot a turn is judged against: the start's for turn 0, the resume handoff's after that
 // (a run resumed before handoff snapshots existed falls back to the start's).
@@ -289,7 +300,12 @@ function report(outdir, meta, n, status, stdout) {
     '',
     n === 0 ? '## Files changed since the brief started' : `## Files changed in turn ${n}, since the resume handoff`,
     lines.length ? lines.join('\n') : '- none',
-    ...earlier.flatMap((t) => ['', `## Turn ${t.turn}'s file check (kept)`, t.lines.length ? t.lines.join('\n') : '- none']),
+    ...earlier.flatMap((t) => [
+      '',
+      t.died ? `## Turn ${t.turn}'s file check (kept; the turn died, so it was taken at the next resume and may include your handoff changes)`
+        : `## Turn ${t.turn}'s file check (kept)`,
+      t.lines.length ? t.lines.join('\n') : '- none',
+    ]),
     '',
     '## Codex report',
     fs.existsSync(lastFile) ? read(lastFile) : `(no final message; see ${path.join(outdir, `stderr-${n}.log`)})`,
@@ -332,7 +348,7 @@ const hasStub = (rel) => { try { return read(path.join(ROOT, rel)).includes('@st
 
 module.exports = {
   findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
-  resumePrompt, codexErrors,
+  resumePrompt, withDeadTurn, codexErrors,
 };
 
 const [cmd, ...a] = require.main === module ? process.argv.slice(2) : ['--required'];
@@ -368,7 +384,9 @@ if (cmd === '--required') {
   checkConfig({ ...roleConfig(saved.role), ...saved });
   const codexJs = codexOrDie();
   const added = addedFile ? parseList(read(addedFile)) : [];
-  const meta = mergeGrant({ ...saved, turns: saved.turns + 1 }, added, hasStub);
+  const died = !fs.existsSync(path.join(outdir, `exit-${saved.turns}`));
+  const checked = died ? withDeadTurn(saved, checkTurn(outdir, saved, saved.turns)) : saved;
+  const meta = mergeGrant({ ...checked, turns: saved.turns + 1 }, added, hasStub);
   // This turn's baseline: what the architect changed at handoff (a helper stub for a NEEDS, its
   // tests, a fixed contract) is not the run's doing.
   fs.writeFileSync(path.join(outdir, `before-${meta.turns}.json`), JSON.stringify(snapshot()));
