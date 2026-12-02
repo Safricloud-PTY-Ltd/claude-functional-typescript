@@ -201,7 +201,7 @@ contract is the exported signature, its JSDoc, and a stub body. Contracts are th
 between agents, so their format is fixed:
 
 ```ts
-import { type Result } from 'neverthrow';
+import type { Result } from 'neverthrow';
 import { stub } from '#shared';
 import type { LineItem, Minor, InvalidDiscount } from '../../types.ts';
 

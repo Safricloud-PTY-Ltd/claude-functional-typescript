@@ -415,6 +415,13 @@ zod 4.6.7.
   where `package.json` goes; a bare repository, a `.git` directory, a bad git config and no
   git on `PATH` (each refused before copying, with git's message); pnpm 9.15, 10.16, 10.26 and
   10.33 refused, 11 and 12 accepted (the pnpm check is unit-tested; only 11.24 was run).
+- `assets.test.cjs` and `bootstrap.test.cjs` also ran on Linux, in `node:24-alpine` (Node
+  24.22.2, git 2.54.1): 24 pass. That run first showed the preflight throwing `ENOTDIR` on a
+  path below a regular file, where Windows answers `ENOENT`; the preflight now stops at the
+  first ancestor that isn't a directory. git's messages there: outside a repository and at a
+  mount boundary both start `fatal: not a git repository (or any `, which `gitState` takes as
+  "outside"; a `GIT_DIR` naming nothing gives `fatal: not a git repository: '<path>'`, which
+  it refuses. Only the node tests ran on Linux, not a bootstrap or `pnpm check`.
 - ESLint, both ways: the barrel rule refused `export type Money = number` in an `index.ts` and
   passed `export type { A } from`, `export type * from`, `export * as c from`,
   `export { d } from` and a comment. A recording fake in `test-support/` passed (the old
