@@ -129,7 +129,8 @@ test('toolchain.json names a package for every package the root configs import',
   const configs = ['eslint.config.js', 'vitest.config.ts', 'packages/shared/vitest.config.ts', 'packages/app/vitest.config.ts'];
   for (const config of configs) {
     const text = fs.readFileSync(path.join(ASSETS, config), 'utf8');
-    for (const [, spec] of text.matchAll(/from '([^.'][^']*)'/g)) {
+    // Import statements only: a comment may quote one.
+    for (const [, spec] of text.matchAll(/^import [^;]*? from '([^.'][^']*)';/gm)) {
       if (spec.startsWith('node:')) continue;
       const name = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0];
       assert.ok(devNames.includes(name), `${config} imports ${spec}`);
@@ -192,6 +193,38 @@ test('copyAssets writes every asset renamed and named, and refuses clashes unles
   assert.notEqual(fs.readFileSync(manifest, 'utf8'), 'mine');
 });
 
+test('copyAssets writes nothing when a path is in the way, with or without overwrite', (t) => {
+  for (const overwrite of [false, true]) {
+    const dir = tempDir(t);
+    // A regular file where packages/ must be a directory, and an original that must survive.
+    fs.writeFileSync(path.join(dir, 'packages'), 'a file, not a directory');
+    fs.writeFileSync(path.join(dir, 'tsconfig.json'), 'original');
+    const result = bootstrap.copyAssets(dir, 'demo', overwrite);
+    assert.deepEqual(result.problems, [`${path.join(dir, 'packages')} is not a directory`], `overwrite ${overwrite}`);
+    assert.equal(result.written, undefined);
+    assert.equal(fs.readFileSync(path.join(dir, 'tsconfig.json'), 'utf8'), 'original');
+    assert.equal(fs.readFileSync(path.join(dir, 'packages'), 'utf8'), 'a file, not a directory');
+    assert.deepEqual(fs.readdirSync(dir).toSorted(), ['packages', 'tsconfig.json']);
+  }
+});
+
+test('copyAssets refuses a destination that is a directory, even with overwrite', (t) => {
+  const dir = tempDir(t);
+  fs.mkdirSync(path.join(dir, 'package.json'));
+  const result = bootstrap.copyAssets(dir, 'demo', true);
+  assert.deepEqual(result.problems, [`${path.join(dir, 'package.json')} exists and is not a regular file`]);
+  assert.deepEqual(fs.readdirSync(dir), ['package.json']);
+});
+
+test('checkPnpm takes pnpm 11 or later and refuses older or unreadable versions', () => {
+  assert.deepEqual(bootstrap.checkPnpm('11.24.0'), { version: '11.24.0' });
+  assert.deepEqual(bootstrap.checkPnpm('12.15.0'), { version: '12.15.0' });
+  for (const output of ['10.26.0', '10.16.0', '9.15.9', '', 'v11.0.0', '11.0', 'pnpm 11.24.0']) {
+    assert.equal(typeof bootstrap.checkPnpm(output).error, 'string', output);
+  }
+  assert.match(bootstrap.checkPnpm('10.33.0').error, /too old/);
+});
+
 test('gitState inits outside a repository, not at its root, and refuses below its root', (t) => {
   const dir = tempDir(t);
   const outside = bootstrap.gitState(dir);
@@ -201,6 +234,23 @@ test('gitState inits outside a repository, not at its root, and refuses below it
   const below = path.join(dir, 'sub');
   fs.mkdirSync(below);
   assert.match(bootstrap.gitState(below).error, /inside the repository/);
+  assert.match(bootstrap.gitState(path.join(dir, '.git')).error, /work tree/);
+});
+
+test('gitState refuses a bare repository, a failing git and a missing git', (t) => {
+  const dir = tempDir(t);
+  if (!bootstrap.gitState(dir).init) return t.skip(`${os.tmpdir()} is inside a git repository`);
+  const badConfig = { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.bare', GIT_CONFIG_VALUE_0: 'bogus' };
+  const bare = path.join(dir, 'bare');
+  fs.mkdirSync(bare);
+  assert.equal(spawnSync('git', ['init', '-q', '--bare'], { cwd: bare }).status, 0);
+  assert.match(bootstrap.gitState(bare).error, /bare repository/);
+  const repo = path.join(dir, 'repo');
+  fs.mkdirSync(repo);
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  assert.match(bootstrap.gitState(repo, badConfig).error, /bad boolean config value/);
+  const noGit = { ...process.env, PATH: path.dirname(process.execPath), Path: path.dirname(process.execPath) };
+  assert.match(bootstrap.gitState(dir, noGit).error, /git didn't run/);
 });
 
 test('the script copies only with --no-install, and exits 1 on a clash or a usage error', (t) => {
@@ -210,6 +260,8 @@ test('the script copies only with --no-install, and exits 1 on a clash or a usag
   assert.equal(go('--name', 'demo', '--target', dir, '--no-install').status, 0);
   assert.ok(fs.existsSync(path.join(dir, 'packages', 'shared', 'src', 'index.ts')));
   assert.ok(!fs.existsSync(path.join(dir, '.git')) && !fs.existsSync(path.join(dir, 'node_modules')));
+  const template = JSON.parse(fs.readFileSync(path.join(ASSETS, 'package.json'), 'utf8')).packageManager;
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).packageManager, template);
   const clash = go('--name', 'demo', '--target', dir, '--no-install');
   assert.equal(clash.status, 1);
   assert.match(clash.stderr, /nothing was written/);

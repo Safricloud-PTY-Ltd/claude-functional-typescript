@@ -11,12 +11,16 @@
 //   --target       where to build it; default the current directory. Made if missing.
 //   --no-lefthook  leave lefthook out (not installed, no git hooks). On Windows its binary's path
 //                  under a deep temp directory passes 260 characters and the install fails.
-//   --no-install   copy and configure only: no git, no pnpm.
-//   --overwrite    replace files that already exist; without it, any clash stops the run before
-//                  anything is written.
+//   --no-install   copy only: no git, no pnpm, and package.json keeps the template's
+//                  packageManager.
+//   --overwrite    replace regular files that already exist; without it, any clash stops the
+//                  run before anything is written. A path no write can fix (a file where a
+//                  directory must go, a directory or symlink where a file must go) always does.
 //
-// Exits 0 when every step succeeded, 1 on a usage error or a clash, and with a failing step's
-// own status otherwise. Tested by bootstrap.test.cjs beside it.
+// Before copying it also checks git (outside any repository, or at a work tree's root; never
+// a bare repository, a directory below a root, or a failing git) and pnpm (major 11 or later).
+// Exits 0 when every step succeeded, 1 on a usage error, a clash or a failed check, and with a
+// failing step's own status otherwise. Tested by bootstrap.test.cjs beside it.
 'use strict';
 const fs = require('node:fs');
 const os = require('node:os');
@@ -106,19 +110,65 @@ function installCommands(toolchain, name, lefthook) {
   return [['pnpm', ['add', '-Dw', ...dev]], ...packages, ...hooks];
 }
 
+/** What is at a path, without following a symlink: 'none', 'dir', 'file' or 'other'. */
+function kindAt(at) {
+  const stat = fs.lstatSync(at, { throwIfNoEntry: false });
+  if (stat === undefined) return 'none';
+  if (stat.isDirectory()) return 'dir';
+  return stat.isFile() ? 'file' : 'other';
+}
+
 /**
- * Copies the assets into target, renamed and named. Writes nothing when a destination exists
- * and overwrite is false; returns the clashes instead.
+ * Checks every destination before anything is written. A problem is something no write can
+ * fix: a directory the copy needs that exists as a file or a symlink, or a destination that
+ * exists as anything but a regular file. A clash is a regular file already there.
+ */
+function preflight(target, files) {
+  const problems = new Set();
+  const clashes = [];
+  for (const [, to] of files) {
+    const parts = path.relative(target, to).split(path.sep);
+    for (let i = 1; i < parts.length; i += 1) {
+      const dir = path.join(target, ...parts.slice(0, i));
+      const kind = kindAt(dir);
+      if (kind !== 'none' && kind !== 'dir') problems.add(`${dir} is not a directory`);
+    }
+    const kind = kindAt(to);
+    if (kind === 'file') clashes.push(to);
+    else if (kind !== 'none') problems.add(`${to} exists and is not a regular file`);
+  }
+  return { problems: [...problems], clashes };
+}
+
+/**
+ * Copies the assets into target, renamed and named. Writes nothing when the preflight finds a
+ * problem, or when a destination exists and overwrite is false; returns what it found instead.
  */
 function copyAssets(target, name, overwrite) {
   const files = listAssets().map((rel) => [rel, path.join(target, ...destination(rel).split('/'))]);
-  const clashes = files.filter(([, to]) => fs.existsSync(to)).map(([, to]) => to);
-  if (clashes.length > 0 && !overwrite) return { clashes };
+  const { problems, clashes } = preflight(target, files);
+  if (problems.length > 0) return { problems, clashes: [] };
+  if (clashes.length > 0 && !overwrite) return { problems: [], clashes };
   for (const [rel, to] of files) {
     fs.mkdirSync(path.dirname(to), { recursive: true });
     fs.writeFileSync(to, withName(fs.readFileSync(path.join(ASSETS, ...rel.split('/')), 'utf8'), name));
   }
-  return { clashes: [], written: files.length };
+  return { problems: [], clashes: [], written: files.length };
+}
+
+// pnpm 11 is the major the configs were measured on, and the first whose defaults the
+// pnpm-workspace.yaml settings assume; older ones lack allowBuilds (10.26) or
+// minimumReleaseAge (10.16), or ignore them.
+const PNPM_MAJOR = 11;
+
+/** Checks `pnpm --version`'s output; returns { version } or { error }. */
+function checkPnpm(output) {
+  const match = /^(\d+)\.\d+\.\d+$/.exec(output);
+  if (match === null) return { error: `pnpm --version gave ${JSON.stringify(output)}; install pnpm ${PNPM_MAJOR} or later first` };
+  if (Number(match[1]) < PNPM_MAJOR) {
+    return { error: `pnpm ${output} is too old: pnpm-workspace.yaml needs ${PNPM_MAJOR} or later (allowBuilds, minimumReleaseAge)` };
+  }
+  return { version: output };
 }
 
 // One install step can take minutes on a cold store; a hung registry call shouldn't take an hour.
@@ -154,15 +204,30 @@ function sameDirectory(a, b) {
 }
 
 /**
- * Whether the target needs `git init`: yes outside any work tree, no at a repository's root.
- * Inside a repository but below its root is an error, because lefthook, .github/ and no-stubs's
- * git grep would all act on the outer repository.
+ * Whether the target needs `git init`: yes outside any repository, no at a work tree's root.
+ * Everything else is an error, found before anything is copied: below a work tree's root
+ * (lefthook, .github/ and no-stubs's git grep would act on the outer repository), a bare
+ * repository or a git directory (no work tree), git missing, and any other git failure.
+ * Outside is recognised by git's own message, read in the C locale.
  */
-function gitState(target) {
-  const top = capture('git', ['rev-parse', '--show-toplevel'], target);
-  if (top.status !== 0) return { init: true };
-  if (sameDirectory(top.stdout, target)) return { init: false };
-  return { error: `${target} is inside the repository at ${top.stdout}; use its root or a directory outside it` };
+function gitState(target, env = process.env) {
+  const result = spawnSync('git', ['rev-parse', '--is-bare-repository', '--show-toplevel'], {
+    cwd: target,
+    encoding: 'utf8',
+    env: { ...env, LC_ALL: 'C', LANGUAGE: 'C' },
+  });
+  if (result.error !== undefined) return { error: `git didn't run (${result.error.code ?? result.error.message}); install git first` };
+  const [bare, top] = (result.stdout ?? '').trim().split('\n');
+  const stderr = (result.stderr ?? '').trim();
+  if (bare === 'true') return { error: `${target} is a bare repository; use a directory with a work tree` };
+  if (result.status !== 0) {
+    if (bare === undefined || bare === '') {
+      if (stderr.startsWith('fatal: not a git repository')) return { init: true };
+    }
+    return { error: `git rev-parse failed in ${target}: ${stderr || `exit ${result.status}`}` };
+  }
+  if (top !== undefined && sameDirectory(top, target)) return { init: false };
+  return { error: `${target} is inside the repository at ${top}; use its root or a directory outside it` };
 }
 
 function main(argv) {
@@ -172,6 +237,10 @@ function main(argv) {
     return 1;
   }
   const target = path.resolve(options.target);
+  if (!['none', 'dir'].includes(kindAt(target))) {
+    process.stderr.write(`bootstrap: ${target} exists and is not a directory\n`);
+    return 1;
+  }
   fs.mkdirSync(target, { recursive: true });
   const git = options.install ? gitState(target) : { init: false };
   if (git.error !== undefined) {
@@ -180,12 +249,17 @@ function main(argv) {
   }
   // Read from a neutral directory, before the copy: inside the target, the asset's own
   // packageManager would make pnpm switch to that version and report it instead.
-  const pnpm = options.install ? capture('pnpm', ['--version'], os.tmpdir()) : undefined;
-  if (pnpm !== undefined && (pnpm.status !== 0 || !/^\d+\.\d+\.\d+$/.test(pnpm.stdout))) {
-    process.stderr.write(`bootstrap: pnpm --version gave ${JSON.stringify(pnpm.stdout)}; install pnpm 11 first\n`);
+  const pnpmRun = options.install ? capture('pnpm', ['--version'], os.tmpdir()) : undefined;
+  const pnpm = pnpmRun === undefined ? undefined : checkPnpm(pnpmRun.status === 0 ? pnpmRun.stdout : '');
+  if (pnpm?.error !== undefined) {
+    process.stderr.write(`bootstrap: ${pnpm.error}\n`);
     return 1;
   }
-  const { clashes, written } = copyAssets(target, options.name, options.overwrite);
+  const { problems, clashes, written } = copyAssets(target, options.name, options.overwrite);
+  if (problems.length > 0) {
+    process.stderr.write(`bootstrap: nothing was written:\n  ${problems.join('\n  ')}\n`);
+    return 1;
+  }
   if (clashes.length > 0) {
     process.stderr.write(
       `bootstrap: these exist already; nothing was written (--overwrite replaces them):\n  ${clashes.join('\n  ')}\n`,
@@ -196,7 +270,7 @@ function main(argv) {
   if (pnpm === undefined) return 0;
 
   const manifest = path.join(target, 'package.json');
-  fs.writeFileSync(manifest, withPackageManager(fs.readFileSync(manifest, 'utf8'), pnpm.stdout));
+  fs.writeFileSync(manifest, withPackageManager(fs.readFileSync(manifest, 'utf8'), pnpm.version));
   // no-stubs (git grep) and lefthook both need a repository.
   if (git.init) {
     const status = run('git', ['init'], target);
@@ -221,5 +295,6 @@ module.exports = {
   packageName,
   installCommands,
   copyAssets,
+  checkPnpm,
   gitState,
 };
