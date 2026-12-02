@@ -1,26 +1,35 @@
 #!/usr/bin/env node
-// Which git and gh commands a sub-agent may run. Called by guard-git.sh with the hook's JSON on
-// stdin; exit 0 allows, exit 2 blocks with the reason on stderr. Deny by default:
+// What a Bash command may do, by who runs it: which git and gh commands a sub-agent may run,
+// and the designer's one command. Called by guard-git.sh with the hook's JSON on stdin; exit 0
+// allows, exit 2 blocks with the reason on stderr. Deny by default:
 //
+//   designer (a sub-agent, or   one command only: node .claude/skills/design-preview/render.cjs
+//   a session started with      with the script's own flags, nothing chained, redirected or
+//   `claude --agent designer`)  expanded, and no --out (designer-policy.cjs). Checked before
+//                               anything else, with or without an agent_id
 //   main session (no agent_id)  anything: the orchestrator, or a solo architect
 //   git-manager (a sub-agent)   any git and any gh, but `git push` only in one shape: the
 //                               checked-out effort branch (feat|fix|chore/<id>) under its own
 //                               name (checkPush). The branch, the PR and CI are its job; main
 //                               changes only by merging the PR
 //   every other sub-agent       read-only git verbs (READ_ONLY below), `git -C <dir>` and
-//                               `--no-pager` only as global options; read-only gh (ghReadOnly)
+//                               `--no-pager` only as global options; read-only gh in the shapes
+//                               gh-policy.cjs lists: help, reads by exact command path, GET-only
+//                               `gh api`, each matched against gh 2.89's own command tree
 //   architect (a sub-agent)     also `git add` and `git commit`, with explicit paths, when
 //                               every file git reports the command would stage or commit lies
 //                               in the architect's own territory and in no other
 //
 // git and gh must run as plain commands: behind xargs, env, a shell -c string, eval, or a
-// command substitution the guard can't read them, so it refuses. It fences mistakes by
-// cooperative agents; it is not a sandbox.
+// command substitution the guard can't read them, so it refuses. For everyone but the designer
+// it fences mistakes by cooperative agents; it is not a sandbox (`node -e` can run anything).
 'use strict';
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { fromShell, repoRelative, load, refusal } = require('./territory.cjs');
+const { ghRefusal } = require('./gh-policy.cjs');
+const { designerRefusal, designerFence } = require('./designer-policy.cjs');
 
 const READ_ONLY = new Set(['status', 'diff', 'log', 'show', 'grep', 'blame', 'rev-parse', 'ls-files',
   'ls-tree', 'cat-file', 'describe', 'shortlog', 'merge-base', 'archive', 'rev-list', 'show-ref',
@@ -29,10 +38,6 @@ const LISTING = { branch: ['--show-current', '--list', '-l', '-a', '-r', '-v', '
 const WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'eval', 'exec', 'xargs', 'env', 'command',
   'sudo', 'nice', 'nohup', 'time', 'timeout', 'pwsh', 'powershell', 'cmd', 'cmd.exe', 'find', 'parallel']);
 
-// gh subcommands that only read, in any group (`gh pr view`, `gh run watch`), and groups that
-// only read.
-const GH_READ = new Set(['view', 'list', 'status', 'diff', 'checks', 'watch']);
-const GH_READ_GROUPS = new Set(['search', 'help', 'version', '--version', '--help', '-h']);
 // git's global options whose value can come as the next word; without this, `git --work-tree .
 // push` would read `.` as the verb.
 const GLOBAL_WITH_VALUE = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--config-env',
@@ -137,7 +142,7 @@ function invocations(command, cwd) {
     // The guard judges the words it sees; bash would hand git something else.
     if (seg.slice(k).some((t) => t.expands)) refuse('a shell expansion ($, a glob, a brace list or ~) in a git or gh command, which the guard can\'t see past; write the value literally (quote a glob meant for git)');
     if (isGh(head)) {
-      found.push({ tool: 'gh', dir, globals: [], verb: seg[k + 1]?.word ?? '', args: seg.slice(k + 2).map((t) => t.word), assigned });
+      found.push({ tool: 'gh', dir, globals: [], verb: seg[k + 1]?.word ?? '', args: seg.slice(k + 2).map((t) => t.word), words: seg.slice(k + 1).map((t) => t.word), assigned });
       continue;
     }
     let at = dir;
@@ -232,26 +237,6 @@ function checkCommit(inv, root, territories, agentId) {
   checkAffected(root, territories, agentId, 'commit', touched(inv.dir, paths));
 }
 
-// gh that only reads: a read subcommand in any group, a read-only group, `gh auth status`, and
-// `gh api` with no method but GET and no request body.
-function ghReadOnly(inv) {
-  if (inv.verb === '' || GH_READ_GROUPS.has(inv.verb)) return true;
-  if (inv.verb === 'auth') return inv.args[0] === 'status';
-  if (inv.verb === 'api') {
-    const a = inv.args;
-    const body = a.some((x) => /^(-f|-F|--field|--raw-field|--input)(=|$)/.test(x) || /^-[fF]./.test(x));
-    const methods = a.flatMap((x, k) => {
-      if (x === '-X' || x === '--method') return [a[k + 1] ?? ''];
-      if (x.startsWith('--method=')) return [x.slice('--method='.length)];
-      if (/^-X./.test(x)) return [x.slice(2)];
-      return [];
-    });
-    return !body && methods.every((m) => m.toUpperCase() === 'GET');
-  }
-  const sub = inv.args.find((x) => !x.startsWith('-'));
-  return GH_READ.has(sub ?? '');
-}
-
 // The git manager's one fence: main moves only by merging the PR. Rather than judge every way
 // git can spell a destination (clusters, --repo, patterns, deletes, abbreviated refs like
 // heads/main, config-driven mappings), the guard accepts one shape: the effort's own branch,
@@ -282,11 +267,27 @@ function checkPush(inv) {
   if (!['HEAD', '@', current].includes(refspec)) refuse(tick(refspec) + " isn't the checked-out branch, " + tick(current) + '. ' + shape);
 }
 
+// The designer's fence, before anything else: a session started with `claude --agent designer`
+// has an agent_type and no agent_id.
+function checkDesigner(input, command) {
+  const root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
+  let tokens;
+  try {
+    tokens = tokenize(command);
+  } catch (e) {
+    if (e instanceof Refused) refuse(designerFence(e.message));
+    throw e;
+  }
+  const why = designerRefusal(command, tokens, input.cwd || root, root);
+  if (why) refuse(why);
+}
+
 function decide(input) {
-  const agentId = input.agent_id;
-  if (!agentId) return;
   const command = input.tool_input?.command ?? '';
   const agentType = input.agent_type ?? '';
+  if (agentType === 'designer') { checkDesigner(input, command); return; }
+  const agentId = input.agent_id;
+  if (!agentId) return;
   if (/request-review\.sh/.test(command) && agentType !== 'git-manager') {
     refuse('requesting a review round posts to GitHub, so it is the git manager\'s job. Ask the orchestrator in a report.');
   }
@@ -299,7 +300,7 @@ function decide(input) {
     ? 'The git manager runs any git and gh, but main changes only by merging the PR, no remote ref is deleted, and a force push takes --force-with-lease.'
     : architect
     ? 'An architect runs read-only git and gh, plus `git add -- <paths>` and `git commit -m <msg> -- <paths>` on its own files. The branch, the working tree, the remote, the PR and CI belong to the git manager; ask the orchestrator in a report.'
-    : 'Sub-agents edit; the architect commits. Read-only git (status, diff, log, show, grep, blame) and read-only gh (view, list, status, diff, checks) are fine. Put what you changed in your report.';
+    : 'Sub-agents edit; the architect commits. Read-only git (status, diff, log, show, grep, blame) and read-only gh (views, lists, diffs, checks, help) are fine. Put what you changed in your report.';
   let found;
   try {
     found = invocations(command, cwd);
@@ -316,8 +317,10 @@ function decide(input) {
   }
   for (const inv of found) {
     if (inv.tool === 'gh') {
-      if (manager || ghReadOnly(inv)) continue;
-      refuse(`\`gh ${[inv.verb, inv.args[0]].filter(Boolean).join(' ')}\` changes GitHub state, or the guard can't tell that it doesn't. ${allowedHere}`);
+      if (manager) continue;
+      const why = ghRefusal(inv.words);
+      if (why) refuse(`${why} ${allowedHere}`);
+      continue;
     }
     if (manager) {
       if (inv.verb === 'push') {
