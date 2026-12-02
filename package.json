@@ -13,6 +13,10 @@
   "files": [
     "bin",
     ".claude",
+    "!.claude/agent-memory",
+    "!.claude/locks",
+    "!.claude/territories",
+    "!.claude/settings.local.json",
     "CLAUDE.md"
   ],
   "repository": {
