@@ -118,6 +118,11 @@ draw.
   module's barrel (a type through a barrel is fine); `shell/` may import its domain's `core/`
   barrel; `app/` may import anything in its package; nothing outside a package's `src/app/`
   imports it (enforced).
+- That run-time check is per module, not per export. So from `core/`, a domain whose barrel
+  re-exports a `shell/` gives types only (`import type`): a function `core/` needs from it,
+  even a pure one, comes in as a parameter wired by `app/`, or moves to `packages/shared`. An
+  example like `import { lineTotal } from '#orders'` in core holds only while `orders` has no
+  `shell/`. `process.getBuiltinModule('fs')` counts as an import of `fs`.
 - `import type { ... }` for types. An import whose every name is a type is `import type`,
   never `import { type X }`, which still loads the module (and, for a barrel, all it
   re-exports). No default exports. No circular imports (all enforced).

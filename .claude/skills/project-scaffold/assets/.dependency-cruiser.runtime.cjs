@@ -4,8 +4,11 @@
  * its shell or its ui, so core could still call I/O, and core or shell could still load React,
  * through another domain's public import (`#queues`, `#greeting`). This pass drops type-only
  * edges (tsPreCompilationDeps: false), because importing a type through a barrel runs nothing,
- * and fails each such rule's `from` module when its `to` is reachable at runtime. The main
- * config keeps type-only edges, which its own rules need. Found in review downstream
+ * and fails each such rule's `from` module when its `to` is reachable at runtime.
+ * Reachability is per module, not per export, so from core a domain whose barrel re-exports a
+ * shell/ gives types only: even a pure function from its core/ fails here, and comes in as a
+ * parameter wired by app/ instead (see code-standards, Imports). The main config keeps
+ * type-only edges, which its own rules need. Found in review downstream
  * (Safricloud-PTY-Ltd/genesys-userconfig-editor#2, round 8; claude-functional-typescript#45),
  * and for ui/ in review of claude-functional-typescript#46.
  */

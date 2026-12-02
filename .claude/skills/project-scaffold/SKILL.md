@@ -87,8 +87,9 @@ package versions (see "Versions" below); copy them as they are, then adjust with
    in `packages/shared/src/` (`errors.test.ts`, `describeCause.test.ts` and
    `boundMessage.test.ts`; `index.test.ts`, the barrel's acceptance test that every module
    has, and `test-support/index.test.ts`, its builder module's; and the type tests
-   `brand.test-d.ts` and `index.test-d.ts`), 104 tests, and an empty domain list. Coverage adds
-   the two slow tests, `errors.slow.test.ts` and `boundMessage.slow.test.ts`. Knip prints
+   `brand.test-d.ts` and `index.test-d.ts`), 105 tests, and an empty domain list. Coverage adds
+   the two slow tests, `errors.slow.test.ts` and `boundMessage.slow.test.ts`; the perf test
+   `boundMessage.perf.test.ts` runs only by hand. Knip prints
    configuration hints and exits 0: `lefthook` (see Versions) and `packages/app`'s entry
    patterns, which match nothing until its first domain. If a step fails here, the
    environment differs from the validated one; fix the environment before touching the
@@ -389,9 +390,12 @@ zod 4.6.7.
 - The unchanged assets reproduced claude-functional-typescript#43: `pnpm check` exited 1 at
   knip ("Unused subpaths (2)").
 - The changed starter tree, with `packages/shared/src/` ported from genesys-userconfig-editor#2
-  at `60e4c2e` (every file's git blob SHA matched): `pnpm check` exit 0 (7 test files, 104
-  tests, both dependency-cruiser passes over 26 modules); `pnpm test:slow` 2 tests in 2 s;
-  `pnpm coverage` 106 tests, 100%; `pnpm mutation` 100 (82 mutants, none in `test-support/`).
+  at `5cea9eb` (every file's git blob SHA matched): `pnpm check` exit 0 (7 test files, 105
+  tests, both dependency-cruiser passes over 29 modules); `pnpm test:slow` 2 tests in 2 s;
+  `pnpm coverage` 107 tests, 100%; `boundMessage.perf.test.ts` run by file, 2 pass;
+  `pnpm mutation` 100 (83 mutants, none in `test-support/`). With
+  `detectProcessBuiltinModuleCalls`, a core file calling `process.getBuiltinModule('fs')` is
+  refused by `core-has-no-dependencies`; without it, only `no-orphans` saw the file.
   With the old `mutate` list Stryker took 40 mutants from `test-support/anyCause.ts`, 7 of
   which survived, and shared's score fell to 93.
 - dependency-cruiser, each rule shown both ways on planted files. The new rules refused, in
@@ -494,8 +498,9 @@ assets/
   packages/shared/src/boundMessage.ts   cuts that message to 10,000 characters, so its JSON can't throw (not exported)
   packages/shared/src/{errors,describeCause,boundMessage}.test.ts  properties, named cases, both neverthrow mappers
   packages/shared/src/{errors,boundMessage}.slow.test.ts  the limits at the engine's maximum string length
+  packages/shared/src/boundMessage.perf.test.ts  a bounded message keeps no large parent string alive (by hand)
   packages/shared/src/test-support/   anyCause, the fast-check arbitrary of every thrown shape; its own index.test.ts
-                                      (ported from genesys-userconfig-editor#2 at 60e4c2e, 2026-12-02)
+                                      (ported from genesys-userconfig-editor#2 at 5cea9eb, 2026-12-02)
   packages/shared/src/index.test.ts   the barrel's acceptance test; also pins that a module's
                                       own index.test.ts may import its barrel (no-own-barrel exempts it)
   packages/shared/src/brand.test-d.ts  type tests for Brand's nominal separation (2026-10-31)

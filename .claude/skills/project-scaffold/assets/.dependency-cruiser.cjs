@@ -189,6 +189,10 @@ module.exports = {
   ],
   options: {
     doNotFollow: { path: 'node_modules' },
+    // process.getBuiltinModule('fs') is an import too: without this, core reaches fs past
+    // core-has-no-dependencies (genesys-userconfig-editor#2, review round 9). The runtime
+    // config inherits it.
+    detectProcessBuiltinModuleCalls: true,
     // A package that builds (a Vite front end, say) writes its bundle here; it isn't source
     // (claude-functional-typescript#23).
     exclude: { path: '^packages/[^/]+/dist/' },

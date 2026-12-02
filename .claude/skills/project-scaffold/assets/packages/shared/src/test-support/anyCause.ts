@@ -32,9 +32,10 @@ const revokedProxies = [
 });
 
 /**
- * Every shape a thrown or rejected value can take, for properties that must hold "for any
- * cause". It is shared, so the suites of `describeCause` and `toUnexpected` can't drift
- * apart in what they cover.
+ * Generates representative thrown or rejected values for properties shared by
+ * `describeCause` and `toUnexpected`. It is shared, so those suites can't drift apart in what
+ * they cover. It never draws a symbol or an `Error` instance, top-level or nested: none in
+ * 100,000 draws at seed 42. Named cases in those suites cover symbols and `Error` instances.
  *
  * Draws from two pools:
  * - `fc.anything` with null-prototype objects, bigints, boxed values, maps, sets, typed
