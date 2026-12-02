@@ -24,7 +24,10 @@ package versions (see "Versions" below); copy them as they are, then adjust with
 | `type` over `interface`; `ReadonlyArray<T>`; `readonly` keyword                                                                                                                                                                                                                                                                                        | `@typescript-eslint/consistent-type-definitions`, `array-type`; `functional/readonly-type` |
 | JSDoc on every export, `@param`/`@returns` described, no types in JSDoc, `@errors` allowed                                                                                                                                                                                                                                                             | `eslint-plugin-jsdoc`                                                                      |
 | Relative imports carry `.ts`; no cycles; no default exports                                                                                                                                                                                                                                                                                            | `eslint-plugin-import-x`                                                                   |
-| Every directory in a package's `src/` is a module entered only through its `index.ts`, at every depth ≤5; no own-barrel imports; barrels only re-export; `core/` never imports `shell/`/`app/`; `core/` imports nothing from node_modules but neverthrow and `#shared`; `shared` is a leaf; a package imports no other package but `shared`, and that only through its barrel; nothing imports a package's `src/app/`; no cycles, orphans, or unresolvable imports; prod never imports tests | `.dependency-cruiser.cjs`                                                                  |
+| Every directory in a package's `src/` is a module entered only through its `index.ts`, at every depth ≤5 (unimported test files included); no own-barrel imports; barrels only re-export; `core/` never imports `shell/`/`app/`; `core/` imports nothing from outside its package's `src/` but neverthrow and `#shared`, type-only imports included, and its tests and `test-support/` add only vitest and fast-check; neither `core/` nor `shell/` imports a `ui/`; `shared` is a leaf; a package imports no other package but `shared`, and that only through its barrel; nothing imports a package's `src/app/`; no cycles, orphans, or unresolvable imports; prod never imports tests or `test-support/` | `.dependency-cruiser.cjs`                                                                  |
+| A barrel declares nothing: no type, no const, no import-then-export                                                                                                                                                                                                                                                                                    | `no-restricted-syntax` on `packages/*/src/**/index.{ts,tsx}`                                |
+| `test-support/` is test code                                                                                                                                                                                                                                                                                                                           | ESLint's Tests override, coverage's and Stryker's excludes, dependency-cruiser             |
+| No contract left unimplemented                                                                                                                                                                                                                                                                                                                         | `pnpm no-stubs` (`git grep` for `@stub` under `packages/`), the last step of `pnpm check`  |
 | No unused files, exports, or dependencies                                                                                                                                                                                                                                                                                                              | `knip`                                                                                     |
 | Tests red before green, type tests, coverage thresholds                                                                                                                                                                                                                                                                                                | `vitest` (`typecheck.enabled`, `coverage.thresholds`)                                      |
 | A test that depends on the clock or the machine can't refuse a push: slow tests run in CI only, perf tests by hand only | `vitest --mode` (`slow`, `perf`, `full`) in each package's `vitest.config.ts`; `pnpm test:slow`, `pnpm perf`, `pnpm coverage` |
@@ -34,34 +37,32 @@ package versions (see "Versions" below); copy them as they are, then adjust with
 
 ## Procedure for a new repository
 
-1. Copy everything in `assets/` to the repo root, preserving paths (the `.github/` and
-   `packages/` directories included). Rename `gitignore` to `.gitignore` and `gitattributes` to
-   `.gitattributes` on the way; `gitignore` ships undotted because npm strips a dotted
-   `.gitignore` out of every tarball it builds, so the dotted name would never survive
-   delivery, and `gitattributes` follows suit. Replace `<project-name>` with the project's
-   name in the three manifests, the root's `name` and the packages' `@<project-name>/…` scope
-   (`sed -i.bak 's/<project-name>/myproj/g' package.json packages/*/package.json && rm package.json.bak packages/*/package.json.bak`;
-   `-i.bak` works with GNU and BSD sed), and set
-   `packageManager` to the pnpm you use (`pnpm pkg set packageManager=pnpm@$(pnpm --version)`);
-   CI's `pnpm/action-setup` reads it.
-2. Install the toolchain. TypeScript is pinned to 6 because typescript-eslint's peer range excludes 7;
-   `@typescript/native-preview` supplies `tsgo` for fast typechecks. The repo is a pnpm
-   workspace, so the toolchain goes to the root with `-w` (pnpm refuses a root `add` without
-   it) and runtime dependencies go to the package that imports them, with `--filter`.
+1. Build it with the script, from the repository's root:
 
    ```bash
-   pnpm add -Dw typescript@6 @typescript/native-preview @types/node \
-     eslint @eslint/js typescript-eslint eslint-config-prettier prettier \
-     eslint-plugin-functional eslint-plugin-jsdoc eslint-plugin-import-x \
-     eslint-import-resolver-typescript @ninoseki/eslint-plugin-neverthrow \
-     vitest @vitest/coverage-v8 fast-check \
-     dependency-cruiser knip lefthook \
-     @stryker-mutator/core @stryker-mutator/vitest-runner
-   pnpm --filter @myproj/shared add neverthrow
-   pnpm --filter @myproj/app add neverthrow zod
-   pnpm approve-builds --all        # lefthook and unrs-resolver need their install scripts
-   pnpm exec lefthook install
+   node .claude/skills/project-scaffold/bootstrap.cjs --name myproj
    ```
+
+   It copies everything in `assets/` there, renames `gitignore` and `gitattributes` to their
+   dotted names (they ship undotted because npm strips a dotted `.gitignore` out of every
+   tarball it builds), puts the name in the three manifests (the root's `name` and the
+   packages' `@myproj/…` scope), sets `packageManager` to the pnpm that runs it (CI's
+   `pnpm/action-setup` reads it), and installs `toolchain.json`: the root's devDependencies
+   with `pnpm add -Dw`, each package's runtime dependencies with `--filter`, then
+   `pnpm exec lefthook install`. It refuses to overwrite a file that exists, listing every
+   clash before writing anything; `--overwrite` replaces them (a repository created with
+   GitHub's `.gitignore`, or a rerun after a failed install). It refuses a directory inside a
+   repository but below its root, and runs `git init` in one outside any repository.
+   `--target <dir>` builds elsewhere, `--no-lefthook` leaves lefthook out, and `--no-install`
+   only copies: no `packageManager`, no repository check, no `git init`, no installs. CI's
+   scaffold job runs the same script, so the procedure and CI install the same list.
+
+   Ranges in `toolchain.json`: TypeScript is held at 6 because typescript-eslint's peer range
+   excludes 7, and `@types/node` at 24 because CI and `engines` run Node 24, and a newer
+   major types APIs Node 24 lacks. Everything else takes its newest release that is older than
+   `minimumReleaseAge`. `@typescript/native-preview` supplies `tsgo` for fast typechecks.
+   `pnpm approve-builds` isn't needed: `allowBuilds` in `pnpm-workspace.yaml` already decides
+   every install script the toolchain has, and pnpm adds a placeholder there for any new one.
 
    Add `drizzle-orm drizzle-zod` (and `-D drizzle-kit`) to the package that has a database,
    and add all three to that workspace's `ignoreDependencies` in `knip.json` until knip finds
@@ -71,13 +72,14 @@ package versions (see "Versions" below); copy them as they are, then adjust with
    `allowBuilds` as `false` (its binary is an optional dependency; the script only validates),
    and drizzle-kit's old `@esbuild-kit/core-utils` esbuild is already overridden.
 
-3. Run `pnpm check` and `pnpm coverage`. On the starter tree both pass, with four test files
-   in `packages/shared/src/` (`errors.test.ts`; `index.test.ts`, the barrel's acceptance test
-   that every module has; and the type tests `brand.test-d.ts` and `index.test-d.ts`) and an
-   empty domain list. Knip prints two configuration hints and exits 0: `lefthook` (see
-   Versions) and `packages/app`'s entry patterns, which match nothing until its first domain.
-   If a step fails here, the environment differs from the validated one; fix the environment
-   before touching the configs.
+3. Run `pnpm check` and `pnpm coverage`. On the starter tree both pass, with six test files
+   in `packages/shared/src/` (`errors.test.ts` and `describeCause.test.ts`; `index.test.ts`,
+   the barrel's acceptance test that every module has, and `test-support/index.test.ts`,
+   its builder module's; and the type tests `brand.test-d.ts` and `index.test-d.ts`), 82
+   tests, and an empty domain list. Knip prints configuration hints and exits 0: `lefthook`
+   (see Versions) and `packages/app`'s entry patterns, which match nothing until its first
+   domain. If a step fails here, the environment differs from the validated one; fix the
+   environment before touching the configs.
 4. Fill in `CLAUDE.md`'s project paragraph and the `build`, `e2e`, and deploy commands.
    `build` and `e2e` ship as no-op placeholders; replace them when the project has something to build or run end to end.
 5. Commit. The first effort can now start with `claude` (the orchestrator), or `claude --agent architect` for a solo architect.
@@ -88,6 +90,22 @@ Copy the configs one at a time, running the matching script after each (`pnpm li
 …). Expect the dependency-cruiser and functional rules to fail on legacy code; that's information
 for the architect's review, not something to silence. Turn a rule to `warn` only with a dated
 comment saying which contribution turns it back to `error`.
+
+A project bootstrapped before 2026-12-02 gets this skill with a `--force` upgrade, but not the
+configs it describes. To take that day's fixes, copy from `assets/`:
+- `.dependency-cruiser.cjs` and `eslint.config.js` whole, then put back the project's own
+  additions (a react-hooks block, say);
+- in `package.json`, `engines`, `deps:graph`, `no-stubs` and `check`;
+- in `knip.json`, the `ignoreIssues` line, only for a package that doesn't yet import
+  through both `#shared` and `#<domain>`; first remove any knip pin and its Dependabot
+  `ignore`, because knip before 6.45 refuses the line;
+- `stryker.config.json`'s `test-support` exclude and `vitest.config.ts`'s `main.{ts,tsx}`;
+- `dependabot.yml`'s `@types/node` ignore, with `pnpm add -Dw @types/node@^24`;
+- from `packages/shared/src/`: `errors.ts`, `describeCause.ts`, `stub.ts`, `errors.test.ts`,
+  `describeCause.test.ts`, `index.test.ts` and `test-support/`.
+
+`Unexpected` gained an enumerable `message`, so code that built one as a literal no longer
+typechecks, and a test that compared one to `{ kind, cause }` (the old starter's did) fails.
 
 ## Decisions baked into the configs
 
@@ -111,9 +129,46 @@ comment saying which contribution turns it back to `error`.
   source. The alias resolves it from the config file instead.
 - **Adding a package** copies `packages/app`'s shape: a `package.json` with the `"#shared"`
   and `"#*"` imports and an `"@<project-name>/shared": "workspace:*"` dependency, a
-  `vitest.config.ts` with the alias and the suite lines (below), and a `knip.json` workspace.
-  The root configs already glob `packages/*`, and ESLint's default-project cap is raised for
-  their config files.
+  `vitest.config.ts` with the alias and the suite lines (below), and a `knip.json` workspace
+  with app's `ignoreIssues` line (next) and its composition root in `entry` when no script
+  names it. The root configs already glob `packages/*`, and ESLint's default-project cap is
+  raised for their config files. A browser package needs more: code-standards, A browser
+  package. Measured with a React package on 2026-12-02 (see Versions).
+- **knip's `subpaths` check is off for `packages/app/package.json` until it's true.** From
+  knip 6.45 an `imports` key nothing uses is an issue, and on the starter tree nothing imports
+  through `#shared` or `#*` yet, so a fresh bootstrap failed `pnpm check`
+  (claude-functional-typescript#43). `ignoreIssues: { "package.json": ["subpaths"] }` in the
+  workspace switches it off for that file only. Once the package imports through both, remove
+  the line: knip prints no hint when it stops being needed (measured with a domain using both),
+  and while it stays, a stale `imports` key goes unreported. knip 6.44 and older refuse the
+  line ("Invalid input", exit 2) because they don't know the issue type; 6.45 and newer load
+  it. A project that pinned knip at 6.44.1 for claude-functional-typescript#43 removes the pin
+  and its Dependabot `ignore`
+  before taking this `knip.json`. Pinning was the other option and it failed twice
+  downstream: `pnpm add --save-exact` kept the caret, and Dependabot's grouped update would
+  have undone it.
+- **`no-stubs` ends `pnpm check`.** `git grep -n --untracked -e @stub -- packages` fails the
+  check while any contract marker is left, so a contract whose implementor never ran can't
+  merge, though nothing calls it. It matches the bare substring `@stub`, as the write guard
+  does. A `git grep` error would pass as "no match", so two guards: `git rev-parse --git-dir`
+  fails the step outside a repository, and `--no-recurse-submodules` stops a user's
+  `submodule.recurse=true` from turning the grep into "--untracked not supported with
+  --recurse-submodules" (it passed with a stub present before the flag). It is written to run
+  under both sh and cmd (which pnpm uses on Windows). Ignored files and submodules under
+  `packages/` aren't searched. The orchestrated loop is unaffected:
+  stubs exist only between a phase's contracts and its bodies, and the effort is pushed after
+  its last phase. The standards' own `// @stub` examples live under `.claude/`, outside the
+  pathspec, and `stub.ts` carries no marker.
+- **`test-support/` is test code everywhere.** ESLint applies the Tests override to
+  `packages/*/src/**/test-support/**`, coverage and Stryker leave it out, and
+  dependency-cruiser's `no-test-imports-in-prod` refuses an import of it from production code
+  (claude-functional-typescript#32, claude-functional-typescript#29). Under `core/`, its own
+  rule lets tests and builders
+  add vitest and fast-check and nothing else.
+- **`core/` is matched below `src/`.** The core rules' paths are
+  `^(packages/[^/]+/src)/(core|.*/core)/`, so a workspace package named `core` isn't taken
+  for functional core. Production core's rule checks every edge by where it lands, so a
+  relative import out of `src/` and a type-only import of any package both fail.
 - **Three test suites, chosen by vitest mode.** Each package's `vitest.config.ts` is a function
   of the mode. With none it runs the normal suite: every `*.test.{ts,tsx}` except the next two.
   `--mode slow` runs only `*.slow.test.{ts,tsx}`, `--mode perf` only `*.perf.test.{ts,tsx}`,
@@ -165,7 +220,18 @@ comment saying which contribution turns it back to `error`.
   vitest plugin would otherwise take the vendored scaffold's own test files as the root
   workspace's.
 - **Tests are exempt from size and immutability rules and from `must-use-result`**, since a test
-  asserts on `isOk()`/`isErr()` rather than consuming the Result.
+  asserts on `isOk()`/`isErr()` rather than consuming the Result. `test-support/` builders are
+  tests here too.
+- **`prefer-immutable-types` ignores `ResultAsync<…>` and `ReactElement`.** neverthrow's
+  `ResultAsync` keeps its promise in a private mutable field and `@types/react` declares
+  `ReactElement`'s fields mutable, so the rule refused every async shell function and every
+  component that names its return type. `settings.immutability` overrides didn't clear them
+  downstream (claude-functional-typescript#31).
+- **A barrel declares nothing.** dependency-cruiser checks where a barrel's re-exports come
+  from, but a declaration makes no import edge, so ESLint refuses anything in an `index.ts`
+  but `export … from`. Its override repeats the base `no-restricted-syntax` list
+  (`restrictedSyntax`), because flat config replaces a rule's options rather than merging
+  them.
 - **`stub()` takes the contract's parameters.** `return stub('name', a, b)` keeps
   `no-unused-vars` on for real code while stubs stay clean.
 - **Unused-arg rule ignores `_`-prefixed names**, for deps a shell function receives but does not use yet.
@@ -204,7 +270,7 @@ skip itself under mutation, or keep it out of the run with a Stryker-only vitest
 Re-validated downstream on 2026-10-28 (genesys-alerts-manager, a fresh bootstrap) with eslint
 10.13, typescript-eslint 8.72, eslint-plugin-jsdoc 65.4.2 (adds `jsdoc/escape-inline-tags`;
 the negative cases above all still refused), dependency-cruiser 18.7, knip 6.43, lefthook 2.2,
-Stryker 10.1, pnpm 11.25. That bootstrap found six asset defects fixed in issue #14 (the
+Stryker 10.1, pnpm 11.25. That bootstrap found six asset defects fixed in claude-functional-typescript#14 (the
 barrel acceptance test refused by `no-own-barrel`, no `src/shared/index.test.ts` in the
 starter tree, `eslint.config.js` past its own `max-lines`, `stryker.config.json` not
 prettier-formatted, the vendored `.claude/` failing `format:check`, `.pnpm-store/`
@@ -278,6 +344,66 @@ slow test, a perf test and a barrel-level `index.slow.test.ts` planted in `packa
 
 Not measured: Linux, and the CI workflow itself.
 
+Re-validated on 2026-12-02 for claude-functional-typescript#45 and the issues beside it, in
+one place: scratch projects on Windows 11, Node 24.19.0, pnpm 11.24.0, each built from these
+assets by `bootstrap.cjs`. Four used `--no-lefthook`; one, in a shorter directory, ran the
+default path, lefthook included: it synced the pre-commit and pre-push hooks, left
+`pnpm-workspace.yaml` untouched (so no build script went undecided), and passed `pnpm check`.
+Resolved that day: typescript 6.0.3, `@typescript/native-preview` 7.0.0-dev.20260707.2, `@types/node`
+24.19.4, eslint 10.16.0, typescript-eslint 8.74.0, eslint-plugin-functional 10.0.1,
+eslint-plugin-jsdoc 65.6.3, eslint-plugin-import-x 4.18.1, eslint-import-resolver-typescript
+4.4.5, `@ninoseki/eslint-plugin-neverthrow` 0.4.0, vitest 5.1.2, fast-check 4.11.0,
+dependency-cruiser 18.9.0, knip 6.49.0, prettier 3.10.1, Stryker 10.1.1, neverthrow 8.2.0,
+zod 4.6.7.
+- The unchanged assets reproduced claude-functional-typescript#43: `pnpm check` exited 1 at
+  knip ("Unused subpaths (2)").
+- The changed starter tree: `pnpm check` exit 0 (6 test files, 82 tests, depcruise over 22
+  modules); `pnpm coverage` 100%; `pnpm mutation` 100 (62 mutants, none in `test-support/`).
+  With the old `mutate` list Stryker took 40 mutants from `test-support/anyCause.ts`, 7 of
+  which survived, and shared's score fell to 93.
+- dependency-cruiser, each rule shown both ways on planted files. The new rules refused, in
+  production `core/`: vitest, a type-only zod import, `node:fs`, a relative import out of
+  `src/`, a `.tsx` file and a nested `core/` file; zod in a core `*.test-d.ts`; `node:fs` in
+  a core `test-support/` file; production importing `test-support/`; `core/` and `shell/`
+  importing `ui/`; an unimported test six directories down. They passed neverthrow (value and
+  type-only), `#shared`, `../types.ts`, core tests with vitest and fast-check, `ui/` importing
+  `core/`, and `packages/core/src/shell/` importing `node:fs`. The old rules caught 2 of
+  those 12 and refused the last. A built `packages/app/dist/` bundle: no-orphans with the old
+  config, excluded with the new.
+- ESLint, both ways: the barrel rule refused `export type Money = number` in an `index.ts` and
+  passed `export type { A } from`, `export type * from`, `export * as c from`,
+  `export { d } from` and a comment. A recording fake in `test-support/` passed (the old
+  config refused its `push`). A `ResultAsync` return type and a `ReactElement` one passed (the
+  old config rated both Mutable); `JSX.Element` is refused by both. `packages/app/dist/` and
+  `.stryker-tmp/` are ignored (the old config failed on both with "not found by the project
+  service").
+- `no-stubs`: exit 0 on the clean tree, with a `// @stub` planted under `.claude/`; exit 1 on
+  an untracked `// @stub` under `packages/`, run by cmd and by bash
+  (`pnpm --config.script-shell`), with and without `submodule.recurse=true` (set through
+  `GIT_CONFIG_*`; without `--no-recurse-submodules` that case exited 0); exit 128 outside a
+  repository, where the unguarded form exits 0. A tracked marker wasn't measured; finding
+  tracked files is `git grep`'s default.
+- `deps:graph`: the mkdir runs under cmd and bash. Graphviz isn't installed here, so the
+  `dot -Tsvg -o` step is unmeasured.
+- `engines`, read from each installed tool: eslint-plugin-jsdoc wants
+  `^22.22.2 || >=24.15.0`, vitest `^22.12.0 || ^24.0.0 || >=26.0.0`, dependency-cruiser
+  `^22||^24||>=26`, and every other tool less. Hence `^24.15.0 || >=26.0.0`.
+- knip and the `subpaths` switch: without it, 6.45.0, 6.45.1, 6.46.0, 6.46.1 and 6.47.0 each
+  report the starter's two subpaths (so 6.45 added the check, not 6.47 as the
+  claude-functional-typescript#43 report guessed); with it, 6.44.1 and 6.44.2 refuse the config and 6.45.0 through 6.49.0 load it. With
+  a domain importing `#orders` and `#shared`, knip printed the same hints with the line and
+  without it.
+- A React package (`packages/web`: React 19.3.1, `@types/react` 19.3.3, jsdom 31.0.1,
+  eslint-plugin-react-hooks 7.1.1) added as code-standards says: `pnpm check` and
+  `pnpm coverage` exit 0 at 100% once the coverage exclude took `main.tsx` too. Without
+  `jsx` and `dom` the typecheck failed (TS17004, TS2584); without jsdom two render tests failed
+  ("document is not defined"); rules-of-hooks refused a conditional hook; `process.env` in
+  browser code typechecked, and `no-restricted-globals` refused it; `core/` importing React was
+  refused. With Vite 8.4 installed, `import.meta.env` failed the typecheck (TS2339) until one
+  web file referenced `vite/client`, after which it typechecked in `packages/app` as well. Not
+  measured: a Vite build or dev server, and Stryker over a React package.
+- `bootstrap.test.cjs` and `assets.test.cjs` pass under `node --test`.
+
 When a tool's major version changes, re-run every script, re-check the negative cases (a
 `let`, a nested named function, a `throw` in core, a `core/` → `shell/` import, a cross-domain
 internal import, an import of another package, an import of `shared` past its barrel), and
@@ -286,8 +412,12 @@ update this section.
 ## Files
 
 ```
+toolchain.json               what a bootstrap installs: root devDependencies, each package's runtime ones
+bootstrap.cjs                builds a project from assets/ and installs toolchain.json (Procedure, step 1; CI)
+bootstrap.test.cjs           node --test: the script's parts, and that the list covers what the configs use
+assets.test.cjs              node --test: the vitest suite table in both package configs
 assets/
-  package.json               the workspace root: scripts, engines; no dependencies of its own
+  package.json               the workspace root: scripts (check ends with no-stubs), engines; no dependencies of its own
   pnpm-workspace.yaml        packages/*, allowBuilds, minimumReleaseAge, audit overrides for dev tooling
   tsconfig.json              one program over packages/*/src
   eslint.config.js
@@ -305,7 +435,10 @@ assets/
   packages/shared/package.json      @<project-name>/shared; exports its barrel
   packages/shared/vitest.config.ts  the shared project; the normal, slow and perf suites by mode; type tests off under Stryker
   packages/shared/src/{index,stub,brand,errors}.ts   the primitives the standards refer to
-  packages/shared/src/errors.test.ts  keeps coverage green on the starter tree
+  packages/shared/src/describeCause.ts  Unexpected's message: any thrown value as text, never throwing (not exported)
+  packages/shared/src/{errors,describeCause}.test.ts  properties over any cause, named cases, both neverthrow mappers
+  packages/shared/src/test-support/   anyCause, the fast-check arbitrary of every thrown shape; its own index.test.ts
+                                      (ported from genesys-userconfig-editor#2 at 295c0c6, 2026-12-02)
   packages/shared/src/index.test.ts   the barrel's acceptance test; also pins that a module's
                                       own index.test.ts may import its barrel (no-own-barrel exempts it)
   packages/shared/src/brand.test-d.ts  type tests for Brand's nominal separation (2026-10-31)

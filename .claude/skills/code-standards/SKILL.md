@@ -41,18 +41,22 @@ packages/
           <adapter>/         module per external thing: db/, http/, clock/, mail/
             index.ts         exports the real adapter and its in-memory fake
             fake.ts          the fake; same port, no I/O; used by every test that needs the port
+        ui/                  module: React components and hooks, in a browser package only (below)
+        test-support/        module: the domain's shared test builders; test code (see Tests)
       app/                   composition root: parses env, builds Deps, wires shell into core
 ```
 
 - A file is named after its primary export: `lineTotal.ts` exports `lineTotal`.
-  `camelCase.ts` for functions, `PascalCase.ts` never (no classes).
+  `camelCase.ts` for functions, `PascalCase.ts` never (no classes). A React component is the
+  one `PascalCase.tsx` (see A browser package).
 - One primary export per core file. A private helper may live in the same file when the
   architect puts it there; it is still a contract, with JSDoc and a `@stub` marker.
 - New files and new directories are architect decisions. Implementors and test-writers
   don't create them (enforced); they report what they need.
 - Tests live beside the code they cover. Type-level tests use `<fn>.test-d.ts`. The toolchain
   and the hooks accept `.test.tsx` and `.test-d.tsx` as well; rendering JSX in one needs the
-  project's own `jsx` setting in `tsconfig.json`, which the scaffold doesn't choose.
+  project's own `jsx` setting in `tsconfig.json`, which the scaffold doesn't choose (see A
+  browser package).
 
 ## Modules
 
@@ -65,8 +69,11 @@ three things; a directory that hides none of them is a file, not a module.
   boundary DTOs and for types whose shape _is_ the contract, never for a module's own data.
 - **A dependency.** Third-party packages and node builtins are imported only inside `shell/`
   adapter modules; `core/` may import `neverthrow` and `#shared` and nothing else from
-  outside its package's `src/` (enforced). Swapping drizzle, the HTTP client, or the mailer
-  is one module's diff.
+  outside its package's `src/`, type-only imports included (enforced). Swapping drizzle, the
+  HTTP client, or the mailer is one module's diff. The rule sees core's own imports, not
+  theirs: a zod schema core took from `types.ts` would still run zod in core, so core takes
+  types and constructors from there, never a schema. React is imported by a browser package's
+  `ui/` modules too (see A browser package).
 - **A choice of implementation.** A port with a real adapter and an in-memory fake, or an
   algorithm with a plausible alternative. The fake is mandatory for every port: writing it is
   what proves the port doesn't leak the real implementation, and tests use it instead of mocks.
@@ -77,6 +84,8 @@ draw.
 
 - The barrel is the contract. It is written first, as a contract like any function, and it
   contains only re-exports (enforced). What the barrel doesn't export doesn't exist outside.
+  A type the module owns, an opaque brand included, is declared in a file of its own and
+  re-exported, never declared in the barrel.
 - Ports are function types declared by the consumer, in the domain's `types.ts`, never by
   the adapter. The adapter module exports `<name>` (real) and `fake<Name>` (fake) satisfying
   the same type.
@@ -96,7 +105,10 @@ draw.
   top-level module use the subpath alias — `import { lineTotal } from '#orders'`;
   `#<name>` resolves to the package's own `src/<name>/index.ts` and to nothing else.
   `packages/shared` maps no `#*`, so its top-level modules reach each other relatively,
-  through the barrel (`../math/index.ts`).
+  through the barrel (`../math/index.ts`). Until a package imports through both `#shared` and
+  `#<domain>`, `knip.json` switches off knip's `subpaths` check for its `package.json`; the
+  change that adds the second of those imports removes the switch, because knip won't say
+  it's no longer needed.
 - `packages/shared` is imported as `#shared` from any package, and resolves to its barrel.
   It imports nothing from the workspace. No package imports another package except
   `shared` (enforced).
@@ -159,12 +171,19 @@ Result (enforced by `eslint-plugin-neverthrow`).
 - Error values are plain, frozen, serialisable objects with a `kind` discriminant:
   `type InvalidDiscount = { readonly kind: 'InvalidDiscount'; readonly discount: number }`.
   Each domain declares its error union in `types.ts` and a small constructor per kind
-  (`invalidDiscount(d)`), so error shapes are decided once.
+  (`invalidDiscount(d)`), which returns it `Object.freeze`d, so error shapes are decided once.
 - A function's error type names exactly the kinds it can produce, not the whole domain
   union. Wide error types hide which failures a caller must consider.
 - The shell edge is the only place exceptions exist. Wrap them at the boundary with
   `ResultAsync.fromPromise(p, toUnexpected)` or `Result.fromThrowable(fn, toUnexpected)`;
   `Unexpected` (in `shared/`) is the kind for failures nobody planned for.
+- `toUnexpected` takes any thrown value and never throws itself. It returns a frozen
+  `{ kind: 'Unexpected', message, cause }`. `message` describes the cause without calling
+  any of its conversion methods: `"Error: boom"` for `new Error('boom')`, `String(cause)` for
+  a primitive, `"non-Error object"` for an object with no string `message`. `cause` is the
+  value itself, neither copied nor frozen. `JSON.stringify` gives `{"kind":"Unexpected",
+  "message":…}`: the cause and its stack never reach a log line or a response by accident.
+  Log the message; inspect the cause when debugging.
 - No `try`/`catch` in core. No `throw` anywhere except `packages/shared/src/stub.ts` and
   shell adapters converting a foreign API.
 
@@ -208,10 +227,14 @@ export const lineTotal = (
   `// @stub billing-2.3`, so parallel architects' items can't be confused. `stub()` throws `NotImplemented`; that is the only way a stub may fail. The
   contract's parameters are passed through so the unused-variable rule stays on for real code.
   The implementor deletes the marker line and the `stub` import when it implements the body.
-  The marker is how hooks recognise a file that is open for implementation (enforced).
-- Implementors change the body and nothing else: not the signature, the JSDoc, the
-  imports, or the tests, and they add no functions. If any of those needs to change, that's
-  a report to the architect, not an edit.
+  The marker is how hooks recognise a file that is open for implementation (enforced). While
+  any `@stub` is left under `packages/`, `pnpm check` fails at its `no-stubs` step (it reads
+  the marker as the write guard does), so a contract whose marker is still there can't merge
+  (enforced). A `stub()` call whose marker was deleted is caught only by its tests.
+- The implementor adds the imports its body needs, of functions and types that already
+  exist, and lists each under Deviations in its report. It never changes the signature, the
+  JSDoc or the tests, and adds no function: one that doesn't exist yet is a NEEDS. Anything
+  else that needs to change is a report to the architect, not an edit.
 
 ## Shell and dependencies
 
@@ -225,8 +248,9 @@ export const lineTotal = (
   mapped into a Result). After that point the types are trusted; core does not re-validate.
 - Drizzle is used only under `shell/db/`. Table schemas derive their zod schemas with
   `drizzle-zod`; a shape is declared once.
-- `app/` parses `process.env` once into a typed `Env` and builds every `Deps` object from
-  it. Nothing else reads `process.env`.
+- `app/` parses the environment once (`process.env` in Node, `import.meta.env` under Vite)
+  into a typed `Env` and builds every `Deps` object from it. Nothing else reads the
+  environment.
 - A port that must not throw (a log, a clock) takes its destination as a parameter, so the
   failure case can be tested at all. A log that writes straight to `process.stderr` can't be
   tested against `EPIPE`.
@@ -252,6 +276,33 @@ Parsed is not the same as bounded. These held up review after review:
   inputs, never one input. That proof is a perf test (`<base>.perf.test.ts`, see Tests).
 - **Two functions that must agree on one rule share a named predicate**, not two guards.
 
+## A browser package
+
+The starter tree is Node. A web front end is a package beside `app` (`project-scaffold`,
+Adding a package; what was measured is in its Versions, 2026-12-02), and React changes this:
+
+- **Components and hooks live in a domain's `ui/` module**, beside `core/` and `shell/`.
+  `ui/` may import React; `core/` never does, and neither `core/` nor `shell/` imports `ui/`
+  (both enforced). A component decides nothing a pure function could: formatting and rules
+  live in `core/`, and the component calls them. Effects reach it as deps in its props,
+  built in `app/`. A component is named for what it renders, in `PascalCase.tsx`, which is
+  how the rules of hooks know it; a hook is `use<Thing>.ts`. One per file.
+- **A component returns `ReactElement` and takes a named props type**
+  (`type GreetingProps = { readonly name: string }`). Lint accepts `ReactElement` as a return
+  type and refuses `JSX.Element` as mutable. An inline props type makes jsdoc ask for a
+  `@param props.<field>` line per field.
+- **Its tests render in jsdom:** `environment: 'jsdom'` in the package's `vitest.config.ts`,
+  and `jsdom` in its devDependencies.
+- **Its configs:** `"jsx": "react-jsx"` and `"dom"` in `lib` in `tsconfig.json`, and the rules
+  of hooks for its files in `eslint.config.js`, with `files` last so the preset can't widen
+  it: `{ ...reactHooks.configs.flat.recommended, files: ['packages/web/src/**/*.{ts,tsx}'] }`.
+- **One tsconfig covers every package, so each runtime's types reach the other's code.**
+  `process.env.X` typechecks in browser code and fails there at run time; refuse the global
+  for the package's files with `no-restricted-globals` (`{ name: 'process', message: … }`).
+  Under Vite, `app/` reads `import.meta.env`, which typechecks only with `vite/client`'s types,
+  and once referenced those reach the Node packages too, as the DOM's globals do. Nothing
+  refuses `import.meta.env` or `document` in Node code yet; a tsconfig per runtime would.
+
 ## Tests
 
 - One normal test file per contract (`<base>.test.ts(x)`), colocated, `describe(fnName)` at
@@ -272,7 +323,12 @@ Parsed is not the same as bounded. These held up review after review:
   Names like `works` or `handles edge case` are rejected in review.
 - Shared test builders live in the domain's own `test-support/` module, not copied into each
   file. They drift into different signatures. `index.test.ts` keeps its own, since it imports
-  only the barrel. Coverage excludes `test-support/`.
+  only the barrel. `test-support/` is test code: lint applies the test rules to it (a fake
+  may record its calls), coverage and Stryker leave it out, and production code may not
+  import it (enforced).
+- A test or builder under `core/` may import `vitest` and `fast-check` besides what core may,
+  and nothing else (enforced). In a perf test that means the global `performance`, not
+  `node:perf_hooks`.
 - A fake replaces a dependency, never the thing under test. A fake server that implements
   the routes itself leaves the real server's routing untested.
 - **Three suites, told apart by file name.** A test goes in the suite its pass depends on:
@@ -338,7 +394,8 @@ Before reporting a file done, check it against this list; the architect will.
 - [ ] No `let`, `class`, `enum`, `any`, `null`, `throw`, `try`, mutation, or default export.
 - [ ] No function declared by an implementor; every named function has a contract.
 - [ ] Failure paths return `Result`/`ResultAsync` with a narrow, named error type.
-- [ ] Core imports nothing from shell, app, or node_modules (neverthrow and `#shared` aside);
-      other modules are reached only through their `index.ts`; module-owned data is opaque.
+- [ ] Core imports nothing from shell, app, ui, or node_modules (neverthrow and `#shared`
+      aside, type-only imports included); other modules are reached only through their
+      `index.ts`; module-owned data is opaque; a barrel declares nothing.
 - [ ] Tests cover every `@param` edge case and every `@errors` kind; no mocks in core.
 - [ ] `tsc --noEmit`, `eslint`, and the file's tests pass; nothing outside the brief was touched.
