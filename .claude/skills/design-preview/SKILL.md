@@ -74,9 +74,12 @@ has its own `--label`, so run them one after another, or label them.
   HTTP errors included.
 - **`note: the page has no viewport meta tag`**: expected for an Artifact page, whose host
   adds one. A page served on its own needs the tag.
-- **`render: note: the browser sandbox is unavailable`** (Linux only): the machine restricts
-  the user namespaces Chrome's sandbox needs (Ubuntu 23.10 and later, most containers), so
-  the run went ahead without the sandbox, as it always does when run as root. A browser
+- **`render: note: the browser sandbox is unavailable`** (Linux only): the machine doesn't let
+  Chrome's sandbox start, so the run went ahead without it, as it always does when run as
+  root. Seen in a container as a non-root user, where Docker's seccomp blocks the user
+  namespaces the sandbox needs. Ubuntu 23.10 and later restrict those namespaces too, yet
+  Google Chrome on the hosted ubuntu-latest runner started its sandbox and no note appeared
+  (CI, 2026-12-02; why it could, not measured). A browser
   without its sandbox gets no network: anything the page loads from the network, localhost
   included, shows as a failed request, and the shots show the page without it. A page that
   is a URL rather than a local file is refused there, with `render: refused: ...`: pages from
@@ -156,15 +159,16 @@ browser fails them, which is how CI runs them. The shell-killed rows of the tabl
   every run of the final script (seven in a row). There, without the sandbox, a local page's
   request to a local server never arrived, and a test that checks it went red when the
   proxy flags were taken out.
-- **Observed in CI** (GitHub-hosted ubuntu-latest, macos-latest and windows-latest, run
-  46954611046, 2026-12-02): every test, the real renders included, passed with
-  `DESIGN_PREVIEW_REQUIRE_BROWSER=1`. Two things in that run went in earlier and are fixed:
-  - macOS left 4 browser processes when a run was killed outright, which led to the
-    watchdog;
-  - windows-latest started a dozen cold browsers at once and none answered within 30s,
-    which led to serial tests and the 90s start.
-- **Still unknown there:** which browser binary each runner used, and whether the Ubuntu
-  runner needed the sandbox fallback. Those logs don't say, and every test passes either
-  way. The suite now prints both (`browser: …`, and "the browser ran with/without its
-  sandbox here"), so later CI logs will. Ubuntu's own `chromium-browser` is a snap, tried
-  last and untested: a snap browser has a private `/tmp`.
+- **Measured in CI** (GitHub-hosted runners, runs 46954611046 and 46958284586, 2026-12-02):
+  every test, the real renders included, passed with `DESIGN_PREVIEW_REQUIRE_BROWSER=1`, and
+  every runner used Google Chrome with its sandbox (the suite's own diagnostics say so):
+  - ubuntu-latest: `/opt/google/chrome/chrome`, sandboxed: the fallback didn't run;
+  - macos-latest: `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`;
+  - windows-latest: `C:\Program Files\Google\Chrome\Application\chrome.exe`.
+
+  Earlier runs found two things since fixed: macOS left 4 browser processes when a run was
+  killed outright (the watchdog), and windows-latest started a dozen cold browsers at once
+  and none answered within 30s (serial tests, and the 90s start).
+- **Not measured:** Ubuntu's own `chromium-browser`, a snap, tried last: a snap browser has
+  a private `/tmp`. Edge on Linux or macOS. And the sandbox fallback on a real Ubuntu 23.10+
+  desktop; it has run only in a container, where Docker's seccomp blocks the sandbox.

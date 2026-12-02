@@ -308,8 +308,10 @@ const launch = ({ browserPath, timeoutMs, root }, extraArgs) => {
 };
 
 // A browser that dies before its first answer naming its sandbox or namespaces couldn't
-// start its sandbox: Ubuntu 23.10 and later restrict the user namespaces it needs ("No usable
-// sandbox"), and Docker's default seccomp profile does the same to a non-root user. There
+// start its sandbox: a Linux that restricts the user namespaces it needs says "No usable
+// sandbox" (Ubuntu 23.10+ does, though Google Chrome on the hosted ubuntu-latest runner
+// started its sandbox, CI 2026-12-02), and Docker's default seccomp profile blocks them for a
+// non-root user. There
 // Alpine's Chromium 158 said "Failed to move to new namespace" and then, depending on a race,
 // "setuid sandbox: failed to move to new namespaces" or "Failed to receive boot message from
 // zygote" (measured 2026-12-02), so the first line is the one to match.

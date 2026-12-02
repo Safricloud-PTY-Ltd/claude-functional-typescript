@@ -111,7 +111,12 @@ describe('shotsFolder', () => {
     assert.notEqual(a, shotsFolder(path.join(dir, 'b', 'option-a.html')));
     assert.equal(shotsFolder(path.join(dir, 'b', '..', 'a', 'option-a.html')), a);
     assert.equal(shotsFolder(pathToFileURL(path.join(dir, 'a', 'option-a.html')).href), a);
-    assert.notEqual(shotsFolder('https://example.com/a'), shotsFolder('https://example.org/a'));
+    // Same readable name, told apart only by the hash: the query is part of where a page is.
+    const queue = shotsFolder('https://example.com/a?view=queue');
+    const detail = shotsFolder('https://example.com/a?view=detail');
+    assert.equal(queue.replace(/-[0-9a-f]{8}$/, ''), detail.replace(/-[0-9a-f]{8}$/, ''));
+    assert.notEqual(queue, detail);
+    assert.equal(shotsFolder('https://example.com/b/../a?view=queue'), queue);
   });
 });
 
