@@ -149,15 +149,20 @@ typechecks, and a test that compared one to `{ kind, cause }` (the old starter's
   before taking this `knip.json`. Pinning was the other option and it failed twice
   downstream: `pnpm add --save-exact` kept the caret, and Dependabot's grouped update would
   have undone it.
-- **`no-stubs` ends `pnpm check`.** `git grep -n --untracked -e @stub -- packages` fails the
-  check while any contract marker is left, so a contract whose implementor never ran can't
-  merge, though nothing calls it. It matches the bare substring `@stub`, as the write guard
-  does. A `git grep` error would pass as "no match", so two guards: `git rev-parse --git-dir`
-  fails the step outside a repository, and `--no-recurse-submodules` stops a user's
-  `submodule.recurse=true` from turning the grep into "--untracked not supported with
-  --recurse-submodules" (it passed with a stub present before the flag). It is written to run
-  under both sh and cmd (which pnpm uses on Windows). Ignored files and submodules under
-  `packages/` aren't searched. The orchestrated loop is unaffected:
+- **`no-stubs` ends `pnpm check`.** It runs
+  `git grep -n --untracked --no-recurse-submodules -e @stub -- packages` and fails the check
+  while any contract marker is left, so a contract whose implementor never ran can't merge,
+  though nothing calls it. It matches the bare substring `@stub`, as the write guard does. It
+  fails closed: a short `node -e` maps git grep's exit 1 (nothing found) to 0, its exit 0
+  (found) to 1, and anything else (an error such as "not a git repository" or a bad config
+  value, a signal, git missing) to 2 with "git grep failed …, so nothing was checked". A shell
+  `&& exit 1 || exit 0` passed every one of those errors. `--no-recurse-submodules` keeps a
+  user's `submodule.recurse=true` from making the grep refuse `--untracked`. Node runs the
+  script, so the same text works under sh and cmd (which pnpm uses on Windows). Not searched:
+  ignored files, submodules and nested repositories, symlinks (git greps regular files only),
+  and a file git can't read, which it reports on stderr and skips while still exiting 1
+  (`pnpm typecheck`, earlier in `check`, fails on an unreadable source file). The orchestrated
+  loop is unaffected:
   stubs exist only between a phase's contracts and its bodies, and the effort is pushed after
   its last phase. The standards' own `// @stub` examples live under `.claude/`, outside the
   pathspec, and `stub.ts` carries no marker.
@@ -390,12 +395,14 @@ zod 4.6.7.
   old config rated both Mutable); `JSX.Element` is refused by both. `packages/app/dist/` and
   `.stryker-tmp/` are ignored (the old config failed on both with "not found by the project
   service").
-- `no-stubs`: exit 0 on the clean tree, with a `// @stub` planted under `.claude/`; exit 1 on
-  an untracked `// @stub` under `packages/`, run by cmd and by bash
-  (`pnpm --config.script-shell`), with and without `submodule.recurse=true` (set through
-  `GIT_CONFIG_*`; without `--no-recurse-submodules` that case exited 0); exit 128 outside a
-  repository, where the unguarded form exits 0. A tracked marker wasn't measured; finding
-  tracked files is `git grep`'s default.
+- `no-stubs`, each case under cmd and under bash (`pnpm --config.script-shell`): exit 0 on the
+  clean tree, with a `// @stub` planted under `.claude/`; exit 1 on an untracked `// @stub`
+  under `packages/`, with and without `submodule.recurse=true` (set through `GIT_CONFIG_*`);
+  exit 2 with a forced git error, with and without a stub (`grep.patternType=bogus`, and
+  `GIT_DIR` pointing nowhere), and, run by node directly, with no git on `PATH` (ENOENT). The
+  shell form it replaced exited 0 on the forced error with a stub present, and on
+  `submodule.recurse=true` before `--no-recurse-submodules`. A tracked marker wasn't measured;
+  finding tracked files is `git grep`'s default.
 - `deps:graph`: the mkdir runs under cmd and bash. Graphviz isn't installed here, so the
   `dot -Tsvg -o` step is unmeasured.
 - `engines`, read from each installed tool: eslint-plugin-jsdoc wants

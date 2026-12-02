@@ -22,7 +22,7 @@
     "deps": "depcruise packages && depcruise packages --config .dependency-cruiser.runtime.cjs",
     "deps:graph": "node -e \"require('node:fs').mkdirSync('reports', { recursive: true })\" && depcruise packages --output-type dot | dot -Tsvg -o reports/deps.svg",
     "deadcode": "knip",
-    "no-stubs": "git rev-parse --git-dir && (git grep -n --untracked --no-recurse-submodules -e @stub -- packages && exit 1 || exit 0)",
+    "no-stubs": "node -e \"const r=require('node:child_process').spawnSync('git',['grep','-n','--untracked','--no-recurse-submodules','-e','@stub','--','packages'],{stdio:'inherit'});if(r.status===1)process.exit(0);console.error(r.status===0?'no-stubs: implement or remove each @stub above':'no-stubs: git grep failed ('+(r.error??r.status)+'), so nothing was checked');process.exit(r.status===0?1:2)\"",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm deps && pnpm deadcode && pnpm no-stubs",
     "mutation": "stryker run",
     "build": "echo 'nothing to build: node runs every package src/ directly' && exit 0",
