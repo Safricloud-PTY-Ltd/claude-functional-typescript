@@ -338,7 +338,7 @@ const launch = ({ browserPath, timeoutMs, root }, extraArgs) => {
     })();
     return closing;
   };
-  return { cdp, close };
+  return { cdp, close, unsandboxed: extraArgs.includes('--no-sandbox') };
 };
 
 // A browser that dies before its first answer naming its sandbox or namespaces couldn't
@@ -355,7 +355,8 @@ const SANDBOX_FAILURE = /sandbox|namespace/i;
 // isn't there, loopback included, and WebRTC may not go around it. So a local page that
 // pulls in a remote script, image or frame can't put remote content in an unsandboxed
 // browser; those requests fail and are listed as failed requests.
-const UNSANDBOXED_ARGS = ['--no-sandbox', '--proxy-server=127.0.0.1:9', '--proxy-bypass-list=<-loopback>',
+const NO_NETWORK = Object.freeze({ proxyServer: '127.0.0.1:9', proxyBypassList: '<-loopback>' });
+const UNSANDBOXED_ARGS = ['--no-sandbox', `--proxy-server=${NO_NETWORK.proxyServer}`, `--proxy-bypass-list=${NO_NETWORK.proxyBypassList}`,
   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
 
 // Why a page can't be rendered without the sandbox, or undefined when it can: only a local
@@ -475,10 +476,11 @@ const describeOverflow = (measured) => {
 // It also keeps the tab's main frame: the document it shows now (its loader, URL, and the URL
 // it couldn't load, if it is an error page), and whether it is loading, so a navigation an
 // --eval starts is followed to the document the shot will show.
-const openTab = async (cdp) => {
+const openTab = async (cdp, unsandboxed) => {
   // A context of its own: cookies and storage that one width and theme leaves can't change
-  // how the next one looks. Downloads are denied per context, so again here.
-  const { browserContextId } = await cdp.send('Target.createBrowserContext');
+  // how the next one looks. Downloads are denied per context, so again here; and without the
+  // sandbox the dead proxy is given to the context itself, not left to the command line's.
+  const { browserContextId } = await cdp.send('Target.createBrowserContext', unsandboxed ? NO_NETWORK : {});
   await cdp.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId });
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
@@ -518,7 +520,7 @@ const settleMainFrame = async (main, timeoutMs) => {
 // tab reused after an --eval that changed the URL's #fragment, going back to the page's own
 // fragment would be a jump within the document, which fires no load event (review of #46).
 // Returns whether every load had a viewport meta tag.
-const shoot = async (cdp, { options, target, base, outDir }) => {
+const shoot = async (cdp, { options, target, base, outDir, unsandboxed }) => {
   const documentStatus = new Map();
   cdp.on(({ method, params }) => {
     if (method === 'Network.responseReceived' && params.type === 'Document') documentStatus.set(params.requestId, params.response.status);
@@ -526,7 +528,7 @@ const shoot = async (cdp, { options, target, base, outDir }) => {
   let meta = true;
   for (const width of options.widths) {
     for (const theme of options.themes) {
-      const tab = await openTab(cdp);
+      const tab = await openTab(cdp, unsandboxed);
       try {
         meta = (await shootOne({ cdp, tab, documentStatus }, { options, target, base, outDir, width, theme })) && meta;
       } finally {
@@ -556,22 +558,25 @@ const shootOne = async ({ cdp, tab, documentStatus }, { options, target, base, o
   if (status >= 400) throw new Error(`${target} answered HTTP ${status}`);
   await send('Runtime.evaluate', { expression: 'document.fonts.ready.then(() => true)', awaitPromise: true });
   await sleep(options.wait);
+  // The page itself may have navigated while it settled (a redirect), and an --eval may (a
+  // click on a link, a location change). Before the --eval, so it acts on the document it
+  // will be shot on, and again before the shot: wait out a navigation in progress, then
+  // refuse an error page or one that answered 400 or more. One not yet started isn't seen.
+  const checkLanded = async (who) => {
+    await settleMainFrame(tab.main, options.timeout * 1000);
+    if (tab.main.loaderId === navigation.loaderId) return;
+    if (tab.main.unreachable) throw new Error(`${who} a page that could not be loaded: ${tab.main.unreachable}`);
+    const landed = documentStatus.get(tab.main.loaderId);
+    if (landed >= 400) throw new Error(`${who} ${tab.main.url}, which answered HTTP ${landed}`);
+  };
+  await checkLanded('the page went on to');
   if (options.eval !== undefined) {
     const ran = await send('Runtime.evaluate', { expression: options.eval, awaitPromise: true }).catch((error) => {
       throw new Error(`--eval did not settle: ${error.message}`);
     });
     if (ran.exceptionDetails) throw new Error(`--eval threw: ${ran.exceptionDetails.exception?.description ?? ran.exceptionDetails.text}`);
     await sleep(options.wait);
-  }
-  // The page itself (a redirect while it settled) or an --eval (a click on a link, a location
-  // change) may have navigated: the shot is of the document the frame shows now, so it must
-  // have loaded, and not be an error. A navigation not yet started by now isn't seen.
-  await settleMainFrame(tab.main, options.timeout * 1000);
-  if (tab.main.loaderId !== navigation.loaderId) {
-    const who = options.eval === undefined ? 'the page went on to' : '--eval left the page at';
-    if (tab.main.unreachable) throw new Error(`${who} a page that could not be loaded: ${tab.main.unreachable}`);
-    const landed = documentStatus.get(tab.main.loaderId);
-    if (landed >= 400) throw new Error(`${who} ${tab.main.url}, which answered HTTP ${landed}`);
+    await checkLanded('--eval left the page at');
   }
   const measured = JSON.parse((await send('Runtime.evaluate', { expression: MEASURE, returnByValue: true })).result.value);
   const pages = Math.max(1, Math.ceil(measured.sh / height));
@@ -628,7 +633,7 @@ const main = async (argv) => {
       browser = launched;
     });
     problems = watchProblems(browser.cdp);
-    meta = await shoot(browser.cdp, { options, target, base, outDir });
+    meta = await shoot(browser.cdp, { options, target, base, outDir, unsandboxed: browser.unsandboxed });
   } finally {
     unwatch();
     await browser?.close();

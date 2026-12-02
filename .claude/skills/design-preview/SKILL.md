@@ -105,8 +105,9 @@ at the same time write the same paths, so run them one after another.
   - a page still loading `--timeout` after its settle;
   - no browser found.
 
-  The navigation checks see only what has started by the end of `--wait` (after `--eval`
-  when there is one). A page that navigates later is shot as it was.
+  The navigation checks, before an `--eval` and again before the shot, cover loads already
+  in progress when the last wait ends. A later navigation can change what a screenshot
+  shows, including between tiles of a full-page capture.
 
 The numbers find what a glance misses, and a glance finds what the numbers can't: contrast,
 hierarchy, a truncated label, a state that looks wrong. Do both.

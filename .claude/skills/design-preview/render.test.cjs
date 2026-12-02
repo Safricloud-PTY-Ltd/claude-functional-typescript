@@ -246,6 +246,26 @@ const FIXTURE = `<!doctype html>
 // Width, height and the top-left pixel of a PNG. The first pixel of the first row comes out
 // of every PNG filter unchanged (its left and upper neighbours are zero), so it needs no
 // unfiltering.
+// A local HTTP server for one test, closed after it; unref'd, server and sockets, so a failing
+// run can't keep the test process alive. Returns its base URL.
+const serve = async (t, handler) => {
+  const server = http.createServer(handler);
+  server.on('connection', (socket) => socket.unref());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  server.unref();
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return `http://127.0.0.1:${server.address().port}`;
+};
+// The URL of a page that answers 404.
+const missingPage = async (t) => `${await serve(t, (request, response) => {
+  response.writeHead(404, { 'content-type': 'text/html' }).end('<p>not here</p>');
+})}/missing`;
+// Whether a run went without the browser's sandbox (as root, or after the fallback).
+const ranUnsandboxed = (r) => process.getuid?.() === 0 || /sandbox is unavailable/.test(r.stderr);
+
 // The shot paths a run printed, in order: the first word of each line that is a PNG path. The
 // printed paths are the run's shots, whatever settings (DESIGN_BROWSER among them) added to
 // their names.
@@ -487,17 +507,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
 
   test('an --eval that takes the page to an HTTP error fails the run with its status', async (t) => {
     const { page, out } = setupPage(t);
-    const server = http.createServer((request, response) => {
-      response.writeHead(404, { 'content-type': 'text/html' }).end('<p>not here</p>');
-    });
-    server.on('connection', (socket) => socket.unref());
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    server.unref();
-    t.after(() => {
-      server.closeAllConnections();
-      server.close();
-    });
-    const url = `http://127.0.0.1:${server.address().port}/missing`;
+    const url = await missingPage(t);
     const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', `location.href = '${url}'`, '--out', out]);
     assert.equal(r.status, 1, r.stdout);
     // Without the sandbox the network is off, so there the page can't be loaded at all.
@@ -506,17 +516,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
 
   test('a page that sends itself to an HTTP error while it settles fails the run, with no --eval', async (t) => {
     const { page, out } = setupPage(t);
-    const server = http.createServer((request, response) => {
-      response.writeHead(404, { 'content-type': 'text/html' }).end('<p>not here</p>');
-    });
-    server.on('connection', (socket) => socket.unref());
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    server.unref();
-    t.after(() => {
-      server.closeAllConnections();
-      server.close();
-    });
-    const url = `http://127.0.0.1:${server.address().port}/missing`;
+    const url = await missingPage(t);
     fs.writeFileSync(page, FIXTURE.replace("console.error('fixture-boom');", `setTimeout(() => { location.href = '${url}'; }, 50);`));
     const r = await render([page, '--widths', '390', '--themes', 'light', '--out', out]);
     assert.equal(r.status, 1, r.stdout);
@@ -535,6 +535,56 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const shots = printedShots(r.stdout);
     assert.equal(shots.length, 4, r.stdout);
     for (const shot of shots) assertColour(readPng(shot).topLeft, [255, 0, 0], path.basename(shot));
+  });
+
+  test('an --eval runs on the page a navigation during the settle lands on, not the one it left', async (t) => {
+    const { page, out } = setupPage(t);
+    // The destination answers 200 after 1s, red by default; the --eval turns it blue.
+    const base = await serve(t, (request, response) => {
+      setTimeout(() => response.writeHead(200, { 'content-type': 'text/html' })
+        .end('<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>html, body { margin: 0; background: rgb(255, 0, 0); }</style></head><body>second</body></html>'), 1000);
+    });
+    // After its own load, so the run's load wait is over and the navigation lands in the settle.
+    fs.writeFileSync(page, FIXTURE.replace("console.error('fixture-boom');",
+      `addEventListener('load', () => setTimeout(() => { location.href = '${base}/second'; }, 50));`));
+    const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', "document.body.style.background = 'rgb(0, 0, 255)'", '--out', out]);
+    if (ranUnsandboxed(r)) {
+      // No network without the sandbox: the destination can't be loaded, and the run says so.
+      assert.equal(r.status, 1, r.stdout);
+      assert.match(r.stderr, /render: the page went on to a page that could not be loaded/);
+      return;
+    }
+    assert.equal(r.status, 0, r.stderr);
+    assertColour(readPng(printedShots(r.stdout)[0]).topLeft, [0, 0, 255], 'the landed page in the --eval state');
+  });
+
+  test('cookies never carry from one width and theme to the next either', async (t) => {
+    const { out } = setupPage(t);
+    let carried = 0;
+    // Red: set its cookie and could read it back, with none before. Blue: one carried over.
+    // Green: couldn't set one at all, so the test would prove nothing.
+    const script = "const had = document.cookie.includes('seen=1'); document.cookie = 'seen=1; path=/';"
+      + " const set = document.cookie.includes('seen=1');"
+      + " document.documentElement.style.background = !set ? 'rgb(0, 255, 0)' : had ? 'rgb(0, 0, 255)' : 'rgb(255, 0, 0)';";
+    const base = await serve(t, (request, response) => {
+      // The page's own request only: the browser asks for /favicon.ico after the page has set
+      // its cookie, in the same visit.
+      if (request.url === '/visit' && (request.headers.cookie ?? '').includes('seen=1')) carried += 1;
+      response.writeHead(200, { 'content-type': 'text/html' })
+        .end(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>html, body { margin: 0; }</style></head><body><script>${script}</script></body></html>`);
+    });
+    const r = await render([`${base}/visit`, '--widths', '390,1280', '--themes', 'light,dark', '--out', out]);
+    if (/render: refused: /.test(r.stderr)) {
+      // Without the sandbox a page from the network is refused; the storage test covers it.
+      t.diagnostic('a URL page is refused here (no sandbox), so cookies were checked only for the refusal');
+      assert.equal(r.status, 1);
+      return;
+    }
+    assert.equal(r.status, 0, r.stderr);
+    const shots = printedShots(r.stdout);
+    assert.equal(shots.length, 4, r.stdout);
+    for (const shot of shots) assertColour(readPng(shot).topLeft, [255, 0, 0], path.basename(shot));
+    assert.equal(carried, 0, 'a request arrived with a cookie from an earlier width or theme');
   });
 
   test('a server that never answers fails the run at --timeout, without a crash', async (t) => {
