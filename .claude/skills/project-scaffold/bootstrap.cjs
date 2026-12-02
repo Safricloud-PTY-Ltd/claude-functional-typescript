@@ -190,23 +190,33 @@ function stage(to, text, mode) {
     fs.writeFileSync(fd, text);
     if (mode !== undefined) fs.fchmodSync(fd, mode);
   } catch (error) {
-    // A failed write (a full disk, say) leaves no temp file behind, and the caller sees the
-    // write's own error, not one from the cleanup.
     try {
       fs.closeSync(fd);
     } catch {
       // the write's error is the one to report
     }
-    fs.rmSync(temp, { force: true });
-    throw error;
+    throw discard(temp, error);
   }
   try {
     fs.closeSync(fd);
   } catch (error) {
-    fs.rmSync(temp, { force: true });
-    throw error;
+    throw discard(temp, error);
   }
   return temp;
+}
+
+/**
+ * Removes a temp file after `error` and returns `error` for the caller to throw: the first
+ * failure (a full disk, say) is the one reported. If the removal fails too, the error carries
+ * the leftover path as `tempFile` and the removal's failure as `cleanupError`.
+ */
+function discard(temp, error) {
+  try {
+    fs.rmSync(temp, { force: true });
+  } catch (cleanupError) {
+    if (error instanceof Error) Object.assign(error, { tempFile: temp, cleanupError });
+  }
+  return error;
 }
 
 // Filesystems without hard links answer these; a copy with COPYFILE_EXCL is exclusive too.
@@ -226,9 +236,10 @@ function writeNew(to, text) {
       if (!NO_HARD_LINKS.has(error.code)) throw error;
       fs.copyFileSync(temp, to, fs.constants.COPYFILE_EXCL);
     }
-  } finally {
-    fs.rmSync(temp, { force: true });
+  } catch (error) {
+    throw discard(temp, error);
   }
+  fs.rmSync(temp, { force: true });
 }
 
 /**
@@ -242,8 +253,7 @@ function writeReplacing(to, text, existing) {
   try {
     fs.renameSync(temp, to);
   } catch (error) {
-    fs.rmSync(temp, { force: true });
-    throw error;
+    throw discard(temp, error);
   }
 }
 

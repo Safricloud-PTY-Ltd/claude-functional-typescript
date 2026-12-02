@@ -17,6 +17,23 @@ const ASSETS = path.join(__dirname, 'assets');
 const toolchain = JSON.parse(fs.readFileSync(path.join(__dirname, 'toolchain.json'), 'utf8'));
 const devNames = toolchain.devDependencies.map(bootstrap.packageName);
 
+const SCRIPT = path.join(__dirname, 'bootstrap.cjs');
+
+/** Runs bootstrap.cjs as a child process with these arguments. */
+const runBootstrap = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+
+// The git tests' prerequisite is git itself, decided without gitState, so a gitState that
+// wrongly refuses a plain directory fails them instead of skipping them.
+const gitMissing = spawnSync('git', ['--version']).status !== 0;
+
+// An environment in which git's repository discovery stops at dir's parent, so dir is
+// outside any repository even when the temp directory sits inside one.
+const isolated = (dir, extra = {}) => ({
+  ...process.env,
+  GIT_CEILING_DIRECTORIES: path.dirname(fs.realpathSync.native(dir)),
+  ...extra,
+});
+
 const tempDir = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bootstrap-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -267,7 +284,55 @@ test('copyAssets writes nothing through a directory that became a link out of th
   assert.match(result.problems.join('\n'), /resolves outside/);
 });
 
-test('copyAssets publishes each file once, package.json with the detected pnpm in it', (t) => {
+// Preloaded into the script's process: logs every file a write call puts in place in the
+// target, so a test counts real publications, main's included, not loop iterations.
+const RECORDER = `'use strict';
+const fs = require('node:fs');
+const log = process.env.PUBLISH_LOG;
+const target = process.env.PUBLISH_TARGET;
+for (const [name, at] of [['linkSync', 1], ['copyFileSync', 1], ['renameSync', 1], ['writeFileSync', 0]]) {
+  const real = fs[name];
+  fs[name] = function (...args) {
+    const result = real.apply(this, args);
+    if (typeof args[at] === 'string' && args[at].startsWith(target)) fs.appendFileSync(log, args[at] + '\\n');
+    return result;
+  };
+}
+`;
+
+test('a full run publishes every file exactly once, package.json with the pnpm that ran it', { skip: gitMissing && 'git is not on PATH' }, (t) => {
+  const dir = tempDir(t);
+  const work = tempDir(t);
+  const target = path.join(dir, 'project');
+  const fakes = path.join(work, 'fakes');
+  fs.mkdirSync(fakes);
+  // A pnpm that answers every call with a version and does nothing: --version is read, and
+  // add and exec succeed without installing anything.
+  fs.writeFileSync(path.join(fakes, 'pnpm'), '#!/bin/sh\necho 11.24.0\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(fakes, 'pnpm.cmd'), '@echo 11.24.0\r\n');
+  const recorder = path.join(work, 'recorder.cjs');
+  fs.writeFileSync(recorder, RECORDER);
+  const log = path.join(work, 'publishes.log');
+  fs.writeFileSync(log, '');
+  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH') ?? 'PATH';
+  const env = {
+    ...process.env,
+    [pathKey]: `${fakes}${path.delimiter}${process.env[pathKey]}`,
+    GIT_CEILING_DIRECTORIES: path.dirname(fs.realpathSync.native(dir)),
+    PUBLISH_LOG: log,
+    PUBLISH_TARGET: target,
+  };
+  const run = spawnSync(process.execPath, ['--require', recorder, SCRIPT, '--name', 'demo', '--target', target, '--no-lefthook'], { env, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const published = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+  const counts = Map.groupBy(published, (file) => file);
+  assert.equal(counts.size, bootstrap.listAssets().length);
+  assert.deepEqual([...counts].filter(([, times]) => times.length !== 1), []);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(target, 'package.json'), 'utf8')).packageManager, 'pnpm@11.24.0');
+});
+
+// Publication counts are the full-run test's job; this one checks the seam and the manifest.
+test('copyAssets visits each file once and writes package.json with the given pnpm', (t) => {
   for (const overwrite of [false, true]) {
     const dir = tempDir(t);
     const publishes = new Map();
@@ -341,6 +406,35 @@ test('copyAssets removes its temp file when staging fails, and keeps the error',
   assert.deepEqual(filesUnder(closeDir).filter((file) => file.endsWith('.tmp')), []);
 });
 
+test('copyAssets keeps the first error when removing the temp file fails too', (t) => {
+  const dir = tempDir(t);
+  const realChmod = fs.fchmodSync;
+  const realRm = fs.rmSync;
+  t.after(() => {
+    fs.fchmodSync = realChmod;
+    fs.rmSync = realRm;
+  });
+  fs.writeFileSync(path.join(dir, 'package.json'), 'existing');
+  fs.fchmodSync = () => {
+    throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+  };
+  fs.rmSync = (at, ...rest) => {
+    if (String(at).endsWith('.tmp')) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return realRm(at, ...rest);
+  };
+  let thrown;
+  try {
+    bootstrap.copyAssets(dir, 'demo', true);
+  } catch (error) {
+    thrown = error;
+  }
+  fs.fchmodSync = realChmod;
+  fs.rmSync = realRm;
+  assert.equal(thrown?.code, 'ENOSPC');
+  assert.match(thrown.tempFile, /\.tmp$/);
+  assert.equal(thrown.cleanupError?.code, 'EACCES');
+});
+
 for (const [mode, umask] of [
   [0o600, 0o002],
   [0o640, 0o077],
@@ -373,18 +467,6 @@ test('checkPnpm takes pnpm 11 or later and refuses older or unreadable versions'
     assert.equal(typeof bootstrap.checkPnpm(output).error, 'string', output);
   }
   assert.match(bootstrap.checkPnpm('10.33.0').error, /too old/);
-});
-
-// The git tests' prerequisite is git itself, decided without gitState, so a gitState that
-// wrongly refuses a plain directory fails them instead of skipping them.
-const gitMissing = spawnSync('git', ['--version']).status !== 0;
-
-// An environment in which git's repository discovery stops at dir's parent, so dir is
-// outside any repository even when the temp directory sits inside one.
-const isolated = (dir, extra = {}) => ({
-  ...process.env,
-  GIT_CEILING_DIRECTORIES: path.dirname(fs.realpathSync.native(dir)),
-  ...extra,
 });
 
 test('gitState inits outside a repository, not at its root, and refuses below its root', { skip: gitMissing && 'git is not on PATH' }, (t) => {
@@ -420,8 +502,7 @@ test('gitState refuses a bare repository, a failing git and a missing git', { sk
 
 test('the script takes a target that links to a directory and refuses one below a file', (t) => {
   const dir = tempDir(t);
-  const script = path.join(__dirname, 'bootstrap.cjs');
-  const go = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+  const go = runBootstrap;
   const real = path.join(dir, 'real');
   fs.mkdirSync(real);
   const link = path.join(dir, 'link');
@@ -439,8 +520,7 @@ test('the script takes a target that links to a directory and refuses one below 
 
 test('the script copies only with --no-install, and exits 1 on a clash or a usage error', (t) => {
   const dir = tempDir(t);
-  const script = path.join(__dirname, 'bootstrap.cjs');
-  const go = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+  const go = runBootstrap;
   assert.equal(go('--name', 'demo', '--target', dir, '--no-install').status, 0);
   assert.ok(fs.existsSync(path.join(dir, 'packages', 'shared', 'src', 'index.ts')));
   assert.ok(!fs.existsSync(path.join(dir, '.git')) && !fs.existsSync(path.join(dir, 'node_modules')));
