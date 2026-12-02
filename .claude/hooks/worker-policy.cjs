@@ -109,7 +109,7 @@ const inside = (root, p) => { const rel = path.relative(root, p); return !rel.st
 // Why a test-writer or implementor may not run this command, or null when the fence passes it
 // (git-policy then applies its git and gh rules). tokens come from git-policy's tokenize, of the
 // command with stripPwdFix already applied; cwd is the hook's cwd, root the project directory.
-function workerRefusal(command, tokens, cwd, root, isTool) {
+function workerRefusal(command, tokens, cwd, root) {
   const why = workerFence;
   if (CONTROL.test(command)) return why('a control character');
   const bad = tokens.find((t) => t.op && !JOINS.has(t.op) && t.op !== 'dup');
@@ -128,7 +128,8 @@ function workerRefusal(command, tokens, cwd, root, isTool) {
       dir = to;
       continue;
     }
-    if (isTool(head) || READERS.has(head)) continue;
+    // Bare names only: ./evil/git is whatever program sits there, not git.
+    if (head === 'git' || head === 'gh' || READERS.has(head)) continue;
     const refused = head === 'pnpm' ? pnpmRefusal(words) : head;
     if (refused) return why(`\`${refused}\` is not on the list`);
   }

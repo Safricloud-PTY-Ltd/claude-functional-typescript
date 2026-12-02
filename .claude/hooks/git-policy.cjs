@@ -62,6 +62,13 @@ const isGit = (w) => /(^|[\\/])git(\.exe)?$/i.test(w);
 const isGh = (w) => /(^|[\\/])gh(\.exe)?$/i.test(w);
 const isTool = (w) => isGit(w) || isGh(w);
 
+// Characters JavaScript's \s or a control code would treat as a break, which bash doesn't.
+const UNSPLIT_CODES = [0x85, 0xa0, 0x1680, 0x180e, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff];
+const isUnsplit = (c) => {
+  const n = c.charCodeAt(0);
+  return (n < 0x20 && n !== 0x09 && n !== 0x0a) || n === 0x7f || (n >= 0x2000 && n <= 0x200b) || UNSPLIT_CODES.includes(n);
+};
+
 class Refused extends Error {}
 const refuse = (why) => { throw new Refused(why); };
 
@@ -107,15 +114,20 @@ function tokenize(s) {
     if ((c === '<' || c === '>' || (c === '&' && s[i + 1] === '>')) && cur !== null && !/^\d+$/.test(cur)) push();
     if (c === '#' && cur === null) { const j = s.indexOf('\n', i); i = j < 0 ? s.length : j; continue; }
     if (c === '\n') { push(); out.push({ op: ';' }); i += 1; continue; }
-    if (/\s/.test(c)) { push(); i += 1; continue; }
-    const redirect = cur === null || /^\d+$/.test(cur) ? /^(&>>?|>>?&?|<&?)(\d+|-)?/.exec(s.slice(i)) : null;
+    // bash splits words on space, tab and newline only. Anything else that looks like a break
+    // (U+00A0, a CR, a vertical tab) is part of the word to bash: reading it as a break would
+    // let a `#` after it pass as a comment while bash runs what follows. So it is refused.
+    if (isUnsplit(c)) refuse(`a control character, or a space bash doesn't split words on (U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}), outside quotes`);
+    if (c === ' ' || c === '\t') { push(); i += 1; continue; }
+    const redirect = cur === null || /^\d+$/.test(cur) ? /^(&>>?|<>|>\||>>?&?|<&?)/.exec(s.slice(i)) : null;
     if (redirect) {
       reset();
-      // A copy of a descriptor (2>&1) only when the number ends the word: bash reads
-      // `>&2out.txt` as a redirection to the file 2out.txt.
-      const after = s[i + redirect[0].length];
-      out.push({ op: redirect[2] && (after === undefined || /[\s;&|()<>]/.test(after)) ? 'dup' : 'redirect' });
-      i += redirect[0].length; continue;
+      // A copy of a descriptor (2>&1, <&0, >&-) needs >& or <& and a descriptor that is the
+      // whole word: `>2`, `2>1` and `&>2` write the file 2 or 1, and bash reads `>&2out.txt` as
+      // the file 2out.txt. A redirection leaves its target as the next word.
+      const fd = redirect[0].endsWith('&') ? /^(\d+|-)(?=$|[ \t\n;&|()<>])/.exec(s.slice(i + redirect[0].length)) : null;
+      out.push({ op: fd ? 'dup' : 'redirect' });
+      i += redirect[0].length + (fd ? fd[0].length : 0); continue;
     }
     const op = ['&&', '||', ';', '|', '&', '(', ')'].find((o) => s.startsWith(o, i));
     if (op) { push(); out.push({ op }); i += op.length; continue; }
@@ -160,7 +172,7 @@ function invocations(command, cwd) {
     // The guard judges the words it sees; bash would hand git something else.
     if (seg.slice(k).some((t) => t.expands)) refuse('a shell expansion ($, a glob, a brace list or ~) in a git or gh command, which the guard can\'t see past; write the value literally (quote a glob meant for git)');
     if (isGh(head)) {
-      found.push({ tool: 'gh', dir, globals: [], verb: seg[k + 1]?.word ?? '', args: seg.slice(k + 2).map((t) => t.word), words: seg.slice(k + 1).map((t) => t.word), assigned });
+      found.push({ tool: 'gh', head, dir, globals: [], verb: seg[k + 1]?.word ?? '', args: seg.slice(k + 2).map((t) => t.word), words: seg.slice(k + 1).map((t) => t.word), assigned });
       continue;
     }
     let at = dir;
@@ -171,7 +183,7 @@ function invocations(command, cwd) {
       globals.push(seg[j].word); j += 1;
       if (GLOBAL_WITH_VALUE.has(seg[j - 1].word)) { globals.push(seg[j]?.word ?? ''); j += 1; }
     }
-    found.push({ tool: 'git', dir: at, globals, verb: seg[j]?.word ?? '', args: seg.slice(j + 1).map((t) => t.word), assigned });
+    found.push({ tool: 'git', head, dir: at, globals, verb: seg[j]?.word ?? '', args: seg.slice(j + 1).map((t) => t.word), assigned });
   }
   return found;
 }
@@ -312,16 +324,17 @@ function checkWorker(input, command) {
     if (e instanceof Refused) refuse(workerFence(e.message));
     throw e;
   }
-  const why = workerRefusal(rest, tokens, input.cwd || root, root, isTool);
+  const why = workerRefusal(rest, tokens, input.cwd || root, root);
   if (why) refuse(why);
   return rest;
 }
 
 // Commands that may name request-review.sh because they only read it: none of them runs a file
 // it is handed (rg's --pre, sed's e and awk's system() do, so they aren't here). git and gh
-// keep their own rules further down; node only runs tests or checks syntax.
+// keep their own rules further down; node only runs tests or checks syntax. Bare names only:
+// ./tools/grep is whatever program sits there.
 const READS_SCRIPT = new Set(['git', 'gh', 'grep', 'cat', 'head', 'tail', 'wc', 'ls', 'diff', 'shellcheck']);
-const readsScript = (words) => READS_SCRIPT.has(isTool(words[0]) ? (isGit(words[0]) ? 'git' : 'gh') : words[0])
+const readsScript = (words) => READS_SCRIPT.has(words[0])
   || (words[0] === 'node' && ['--test', '--check'].includes(words[1]))
   || (/^(ba)?sh$/.test(words[0]) && words[1] === '-n');
 
@@ -342,17 +355,32 @@ function checkReviewRequest(command) {
   }
 }
 
+// git grep's options that take a value: short ones end a cluster (the rest of the word, or the
+// next word, is the value: `-eOrderId` searches for OrderId), long ones take the next word.
+const GREP_SHORT_VALUED = 'efABCm';
+const GREP_LONG_VALUED = new Set(['--regexp', '--file', '--after-context', '--before-context', '--context', '--max-count', '--max-depth', '--threads']);
+
 // What a sub-agent's read-only git may not carry: --output (diff, log and show write the file it
-// names; git takes any unambiguous prefix, so --outp= too) and grep's -O (it runs the pager it names).
+// names; git takes any unambiguous prefix, so --outp= too) and grep's -O (it runs the pager it
+// names). Option values are skipped, so a pattern is never read as an option.
 function checkReadArgs(inv, allowedHere) {
-  const end = inv.args.indexOf('--');
-  const options = end < 0 ? inv.args : inv.args.slice(0, end);
-  const writes = options.find((a) => {
-    const name = a.split('=')[0];
-    return (name.length >= 4 && ('--output'.startsWith(name) || '--open-files-in-pager'.startsWith(name)))
-      || (inv.verb === 'grep' && /^-[^-]*O/.test(a));
-  });
-  if (writes) refuse(`\`git ${inv.verb} ${writes}\` writes a file or runs a program. ${allowedHere}`);
+  const grep = inv.verb === 'grep';
+  const writes = (a) => refuse(`\`git ${inv.verb} ${a}\` writes a file or runs a program. ${allowedHere}`);
+  for (let k = 0; k < inv.args.length; k += 1) {
+    const a = inv.args[k];
+    if (a === '--') return;
+    if (a.startsWith('--')) {
+      const name = a.split('=')[0];
+      if (name.length >= 4 && ('--output'.startsWith(name) || '--open-files-in-pager'.startsWith(name))) writes(a);
+      if (grep && GREP_LONG_VALUED.has(name) && !a.includes('=')) k += 1;
+      continue;
+    }
+    if (!grep || !a.startsWith('-') || a === '-') continue;
+    for (let j = 1; j < a.length; j += 1) {
+      if (a[j] === 'O') writes(a);
+      if (GREP_SHORT_VALUED.includes(a[j])) { if (j === a.length - 1) k += 1; break; }
+    }
+  }
 }
 
 const SHELL_TOOLS = new Set(['Bash', 'Monitor']);
@@ -402,6 +430,9 @@ function decide(input) {
     refuse('`git push` runs alone in its own call, with nothing chained before or after it (&&, ;, |, a newline), so the guard checks the branch the push will actually use.');
   }
   for (const inv of found) {
+    // A path (./tools/git, /usr/local/bin/gh) is whatever program sits there, given git's or
+    // gh's permissions by its name. Sub-agents run them by bare name, from PATH.
+    if (!manager && inv.head !== inv.tool) refuse(`\`${inv.head}\`: run ${inv.tool} by its bare name, not a path, so the guard knows which program runs. ${allowedHere}`);
     if (inv.tool === 'gh') {
       if (manager) continue;
       // GH_HOST, GH_ENTERPRISE_TOKEN, GH_DEBUG and the like change where gh goes and what it

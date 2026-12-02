@@ -13,12 +13,18 @@ const { spawnSync } = require('node:child_process');
 
 const HOOKS = ['guard-git.sh', 'git-policy.cjs', 'gh-policy.cjs', 'designer-policy.cjs', 'worker-policy.cjs', 'territory.cjs'];
 const SCRIPT = '.claude/skills/design-preview/render.cjs';
+// A no-break space, built from its code so the source stays plain ASCII.
+const NBSP = String.fromCharCode(0xa0);
 
 // A fake project: the hooks under .claude/hooks, run from CLAUDE_PROJECT_DIR as in a session.
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'git-policy-test-'));
 test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 fs.mkdirSync(path.join(ROOT, '.claude', 'hooks'), { recursive: true });
 HOOKS.forEach((f) => fs.copyFileSync(path.join(__dirname, f), path.join(ROOT, '.claude', 'hooks', f)));
+// The render script's parser, which the designer's fence reads its arguments with.
+const ARGS = path.join(__dirname, '..', 'skills', 'design-preview', 'args.cjs');
+fs.mkdirSync(path.join(ROOT, '.claude', 'skills', 'design-preview'), { recursive: true });
+fs.copyFileSync(ARGS, path.join(ROOT, '.claude', 'skills', 'design-preview', 'args.cjs'));
 const DESIGN = path.join(ROOT, 'contributions', 'in-progress', '2026-12-02-x', 'design');
 fs.mkdirSync(DESIGN, { recursive: true });
 
@@ -169,6 +175,7 @@ test('#41: a designer runs the render script, quoted --eval included, as a sub-a
     `${render} ${page} --eval 'document.body.dataset.state = "$open"'`,
     `${render} file:///C:/work/design/option-a.html --widths 390`,
     `${render} "C:\\work\\design\\option-a.html" --label http:x`,
+    `${render} /c/work/design/option-a.html --eval -1`,
     `${render} --help`,
     `node ./${SCRIPT} ${page}`,
     `node "${path.join(ROOT, ...SCRIPT.split('/'))}" ${page}`,
@@ -211,6 +218,15 @@ test('#41: everything else a designer runs is refused, with the reason and the o
     // The page is a local file, never a site: on Linux the browser may run unsandboxed.
     ...['https://example.com/a', 'http://localhost:3000', 'HTTPS://x.test', "'javascript:alert(1)'", 'data:text/html,x',
       'ftp://x.test/a', 'chrome://settings', 'about:blank'].map((url) => [`${render} ${url} --widths 390`, /never a site/]),
+    // A UNC path or a file: URL with a host is another machine's file.
+    ...["'\\\\host\\share\\x.html'", '//host/share/x.html', 'file://host/share/x.html', 'file:////host/share/x.html',
+      'FILE://server/x.html', 'file://localhost/x.html'].map((p) => [`${render} ${p}`, /never a site, a UNC path or another host/]),
+    // The fence reads the arguments with the script's own parser: a value never starts with --,
+    // so `--eval --widths <url>` is an error to both, not JavaScript and a page to one of them.
+    [`${render} --eval --widths https://evil.test/`, /needs a value/],
+    [`${render} ${page} --label --full`, /needs a value/],
+    [`${render} ${page} other.html`, /one page at a time/],
+    [`${render} ${page} --widths 99999`, /--widths takes whole numbers/],
   ];
   for (const [command, pattern] of cases) {
     refused(ask('designer', command), pattern, JSON.stringify(command));
@@ -225,6 +241,79 @@ test('#41: the script path resolves against the hook\'s cwd, so a copy in the de
 
 test('#41: the designer\'s fence is its own: the main session, an architect and Explore keep their shell', () => {
   for (const who of ['main', 'architect', 'Explore']) allowed(ask(who, 'sed -n 1p design.md && ls | head'), who);
+});
+
+test('#41: the fence and the render script read the same page from the same words', () => {
+  const { parseArgs } = require(ARGS);
+  const lists = [[page], [page, '--eval', '-1'], ['--eval', '--widths', 'https://evil.test/'], [page, '--label', 'x', 'https://evil.test/'],
+    ['--help'], [page, '--full', '--eval', 'document.title'], ['https://evil.test/'], [page, 'other.html']];
+  for (const argv of lists) {
+    const parsed = parseArgs(argv);
+    const quoted = argv.map((w) => `'${w}'`).join(' ');
+    const r = ask('designer', `${render} ${quoted}`);
+    const local = parsed.ok && (parsed.options.page === undefined || !/^[a-z][a-z0-9+.-]+:/i.test(parsed.options.page));
+    assert.equal(r.status, local ? 0 : 2, `${argv.join(' ')}: parser says ${JSON.stringify(parsed)}; ${r.stderr}`);
+  }
+});
+
+test('#41: without the render script\'s parser the fence refuses every command', (t) => {
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'git-policy-noparser-'));
+  t.after(() => fs.rmSync(bare, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(bare, '.claude', 'hooks'), { recursive: true });
+  HOOKS.forEach((f) => fs.copyFileSync(path.join(__dirname, f), path.join(bare, '.claude', 'hooks', f)));
+  refused(ask('designer', `${render} ${page}`, { root: bare, cwd: bare }), /args\.cjs, could not be loaded/, 'no parser');
+});
+
+test('#41: the main session checks a command a designer hands it with designer-policy.cjs --check', () => {
+  const check = (command, args = ['--check']) => spawnSync('node', [path.join(ROOT, '.claude', 'hooks', 'designer-policy.cjs'), ...args], {
+    input: command, cwd: ROOT, env: { ...process.env, CLAUDE_PROJECT_DIR: ROOT }, encoding: 'utf8',
+  });
+  const ok = check(`${render} ${page} --eval "document.querySelector('#x').click()"\n`);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout, 'ok\n');
+  for (const command of [`${render} ${page}; rm -rf x`, `${render} https://evil.test/`, 'sed -i s/a/b/ x', `${render} ${page}\nrm x\n`,
+    `${render} ${page} --eval "$(id)"`, `${render} ${page}${NBSP}#; rm x`]) {
+    const r = check(command);
+    assert.equal(r.status, 2, `${JSON.stringify(command)} was accepted`);
+    assert.match(r.stderr, /^designer-policy: the designer runs one command in Bash/, command);
+  }
+  assert.equal(check(`${render} ${page}`, []).status, 1, 'no --check');
+});
+
+test('a space bash doesn\'t split on, or a control character, outside quotes is refused in every fence', () => {
+  for (const c of [0xa0, 0x2028, 0x0b, 0x0c, 0x3000, 0xfeff].map((n) => String.fromCharCode(n))) {
+    refused(ask('designer', `${render} ${page}${c}#; rm -rf x`), /control character|doesn't split/, `designer U+${c.charCodeAt(0).toString(16)}`);
+    refused(ask('implementor', `pnpm exec vitest run x.test.ts${c}#; rm -rf x`), /control character|doesn't split/, `implementor U+${c.charCodeAt(0).toString(16)}`);
+    refused(ask('git-manager', `git push origin HEAD${c}#; git push origin main`), /control character|doesn't split/, `git manager U+${c.charCodeAt(0).toString(16)}`);
+    refused(ask('architect', `git status${c}#; git push origin main`), /control character|doesn't split/, `architect U+${c.charCodeAt(0).toString(16)}`);
+  }
+  allowed(ask('architect', `git log --grep "a${NBSP}b"`), 'quoted, it is part of the word');
+});
+
+test('a descriptor copy needs >& or <& and a whole-word descriptor; anything else redirects to a file', () => {
+  for (const r of ['>2', '2>1', '&>2', '>>2', '>|out', '<>out', '>& out', '>&2out.txt']) {
+    refused(ask('implementor', `pnpm exec vitest run x.test.ts ${r}`), /redirection to a file/, r);
+    refused(ask('designer', `${render} ${page} ${r}`), /operator/, `designer ${r}`);
+  }
+  for (const r of ['2>&1 | tail -5', '>&2', '1>&2', '2>&-']) allowed(ask('implementor', `pnpm exec vitest run x.test.ts ${r}`), r);
+});
+
+test('git and gh run by bare name only: a path is whatever program sits there', () => {
+  for (const [who, command] of [['implementor', './evil/git status'], ['test-writer', '/usr/bin/git diff'], ['architect', './evil/git status'],
+    ['Explore', '/usr/bin/gh pr view 3'], ['architect', 'tools/gh.exe issue list'], ['architect', `./grep x .claude/skills/pr-review/request-review.sh`]]) {
+    refused(ask(who, command), /bare name|is not on the list|the git manager's job/, `${who}: ${command}`);
+  }
+  allowed(ask('git-manager', '/usr/bin/git status'), 'the git manager');
+});
+
+test('git grep: a value attached to -e, -f, -A, -B, -C or -m is not read as options', () => {
+  for (const command of ['git grep -eOrderId', 'git grep -nieOrder', 'git grep -e -O', 'git grep --regexp -O', 'git grep -A 3 -e Order',
+    'git grep -C2 -e x', 'git grep -fOpatterns.txt']) {
+    allowed(ask('implementor', command), command);
+  }
+  for (const command of ['git grep -nO x', 'git grep -e x -O', 'git grep -iOless x', 'git grep -e x --open=node']) {
+    refused(ask('implementor', command), /writes a file or runs a program/, command);
+  }
 });
 
 test('Windows: the script may be named in Git Bash\'s /c/... spelling', { skip: process.platform !== 'win32' }, () => {
