@@ -23,7 +23,7 @@
 // a casual `sed -i`, `tee` or `>`, not a test written to write files.
 'use strict';
 const path = require('node:path');
-const { fromShell } = require('./territory.cjs');
+const { fromShell, repoRelative } = require('./territory.cjs');
 
 const PWD_FIX = /^\s*cd "\$\(pwd -W\)"\s*(&&|;|$)/;
 const READERS = new Set(['cat', 'ls', 'grep', 'head', 'tail', 'wc', 'pwd', 'echo', 'true']);
@@ -104,7 +104,6 @@ function pnpmRefusal(words) {
   return `pnpm exec ${tool ?? ''}`.trim();
 }
 
-const inside = (root, p) => { const rel = path.relative(root, p); return !rel.startsWith('..') && !path.isAbsolute(rel); };
 
 // Why a test-writer or implementor may not run this command, or null when the fence passes it
 // (git-policy then applies its git and gh rules). tokens come from git-policy's tokenize, of the
@@ -123,9 +122,10 @@ function workerRefusal(command, tokens, cwd, root) {
     if (!seg[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return why('an environment variable in front of a command');
     const head = words[0];
     if (head === 'cd') {
-      const to = path.resolve(dir, fromShell(words[1] ?? '.'));
-      if (words.length !== 2 || !inside(path.resolve(fromShell(root)), to)) return why('`cd` takes one folder inside the project');
-      dir = to;
+      // Canonical, as the designer's script check is: the project directory and the hook's cwd
+      // can name one folder differently (an 8.3 name, a symlink such as macOS's /var).
+      if (words.length !== 2 || repoRelative(root, words[1], dir) === null) return why('`cd` takes one folder inside the project');
+      dir = path.resolve(dir, fromShell(words[1]));
       continue;
     }
     // Bare names only: ./evil/git is whatever program sits there, not git.

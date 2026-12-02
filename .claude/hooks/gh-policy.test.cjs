@@ -6,7 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const { commandPath, TREE, READS } = require('./gh-policy.cjs');
+const { commandPath, TREE, READS, WEB } = require('./gh-policy.cjs');
 
 // Every canonical path the tree names: its groups and their subcommands, aliases dropped.
 const PATHS = Object.entries(TREE).flatMap(([key, children]) => {
@@ -44,4 +44,12 @@ test('every path in the tree is one gh 2.89.0 has', { skip: !is289 && `gh is ${v
     .map((l) => l.replace(/^#+ gh /, '').replace(/ [<[{-].*$/, '').trim()));
   const missing = PATHS.filter((p) => !listed.has(p));
   assert.deepEqual(missing, [], `paths gh 2.89.0 doesn't list: ${missing.join(', ')}`);
+});
+
+test('the reads said to open a browser with -w are exactly those whose help lists -w, --web', { skip: !is289 && 'gh is not 2.89.0' }, () => {
+  for (const read of READS) {
+    const help = spawnSync('gh', ['help', ...read.split(' ')], { encoding: 'utf8' });
+    assert.equal(WEB.has(read), /-w, --web\b/.test(help.stdout + help.stderr), read);
+  }
+  for (const read of WEB) assert.ok(READS.has(read), `${read} is in WEB but not a read`);
 });

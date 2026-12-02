@@ -109,7 +109,9 @@ test('commands that change GitHub, run another program or open a browser stay re
 test('a short flag that takes a value takes the rest of its cluster: -lworkflow is a label, not -w', () => {
   for (const command of ['gh issue list -lworkflow --limit 1 --json number', 'gh pr list -Swip', 'gh issue list -Lw', 'gh run list -wbuild',
     'gh run list -w build', 'gh repo view -bwip', 'gh pr view 3 -Rowner/wiki', 'gh issue view 3 --json title -tw', 'gh issue list -qw',
-    'gh auth status -hgithub.com', 'gh auth status -ah tenant.ghe.com']) {
+    'gh auth status -hgithub.com', 'gh auth status -ah tenant.ghe.com',
+    // No -w, --web on these: cache list's -k takes a key, run list's -w is --workflow.
+    'gh cache list -kworkflow --limit 1 --json id', 'gh run list -w ci', 'gh secret list -aw']) {
     allowed(ask('architect', command), command);
   }
   for (const command of ['gh issue list -w', 'gh issue list -wlbug', 'gh issue view 3 -cw', 'gh pr view 3 -cwR o/r', 'gh workflow view ci -yw']) {

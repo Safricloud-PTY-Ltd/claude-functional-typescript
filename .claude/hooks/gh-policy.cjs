@@ -177,6 +177,12 @@ const VALUE_SHORTS = {
   'secret list': 'aeo', 'workflow list': 'L', 'workflow view': 'r', 'variable list': 'eo',
 };
 const valueShorts = (name) => (VALUE_SHORTS[name] ?? '') + (name === 'auth status' ? 'R' : 'Rqt');
+// The reads that define -w, --web (gh 2.89: each read's own help, and its source). On any other
+// read, -w is another flag or none (cache list -k takes a key, run list -w is --workflow).
+const WEB = new Set(['agent-task list', 'agent-task view', 'codespace list', 'gist view', 'issue list', 'issue view',
+  'label list', 'pr checks', 'pr diff', 'pr list', 'pr view', 'project list', 'project view', 'release view', 'repo view',
+  'repo autolink list', 'repo license view', 'ruleset list', 'ruleset view', 'run view', 'search code', 'search commits',
+  'search issues', 'search prs', 'search repos', 'workflow view']);
 
 // The flag letters a word sets: a single-dash cluster's letters up to the first that takes a value.
 function shortFlags(word, values) {
@@ -193,8 +199,8 @@ function readRefusal(words) {
   const args = words.slice(path.length);
   const values = valueShorts(name);
   const sets = (letter, long) => args.some((w) => new RegExp(`^--${long}(=|$)`).test(w) || shortFlags(w, values).includes(letter));
-  // --web opens a browser on the owner's screen; under run list, -w is --workflow, a value.
-  if (sets('w', 'web')) return `\`gh ${name}\` with --web (or -w) opens a browser; read the output instead.`;
+  // --web opens a browser on the owner's screen, on the reads that define it.
+  if (WEB.has(name) && sets('w', 'web')) return `\`gh ${name}\` with --web (or -w) opens a browser; read the output instead.`;
   if (name === 'auth status' && sets('t', 'show-token')) return '`gh auth status --show-token` prints the token into the transcript.';
   return '';
 }
@@ -213,4 +219,4 @@ function ghRefusal(words) {
   return `\`gh ${shown}\` changes GitHub state, or the guard can't tell that it doesn't. ${SHAPES}`;
 }
 
-module.exports = { ghRefusal, commandPath, TREE, READS };
+module.exports = { ghRefusal, commandPath, TREE, READS, WEB };

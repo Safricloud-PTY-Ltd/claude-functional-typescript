@@ -6,6 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const support = require('./test-support.cjs');
 
@@ -109,6 +110,33 @@ test('eslint and prettier: no fixing, writing, caching or servers', () => {
     'pnpm exec prettier --write x.ts', 'pnpm exec prettier -w x.ts', 'pnpm exec prettier -cw x.ts', 'pnpm exec prettier --cache x.ts',
     'pnpm exec prettier --plugin ./x.cjs x.ts']) {
     refused(command, /is not on the list/);
+  }
+});
+
+// The project directory and the hook's cwd can spell one folder differently: an 8.3 name
+// (C:\Users\SOMEON~1) against the long one, or a symlink (macOS's /var against /private/var).
+test('cd is judged on the canonical path: every spelling of the project names the same folders', (t) => {
+  const spellings = [ROOT, fs.realpathSync.native(ROOT)];
+  const link = path.join(os.tmpdir(), `worker-policy-link-${process.pid}-${Date.now()}`);
+  try {
+    fs.symlinkSync(spellings[1], link, process.platform === 'win32' ? 'junction' : 'dir');
+    // The link alone, never through it: a junction is removed with rmdir, a symlink with unlink.
+    t.after(() => { try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); } });
+    spellings.push(link);
+  } catch {
+    // No symlink here; the other spellings still run.
+  }
+  if (new Set(spellings).size < 2) {
+    t.skip('this project has one spelling here, so there is nothing to compare');
+    return;
+  }
+  for (const root of spellings) {
+    for (const cwd of spellings) {
+      const inside = support.ask(root, 'implementor', 'cd .claude && ls', { cwd });
+      assert.equal(inside.status, 0, `project ${root}, cwd ${cwd}: ${inside.stderr}`);
+      const outside = support.ask(root, 'implementor', 'cd .. && ls', { cwd });
+      assert.equal(outside.status, 2, `project ${root}, cwd ${cwd}: cd .. was allowed`);
+    }
   }
 });
 
