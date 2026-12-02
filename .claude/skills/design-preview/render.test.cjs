@@ -15,7 +15,7 @@ const zlib = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const {
-  browserCandidates, findBrowser, pageName, shotsFolder, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
+  browserCandidates, findBrowser, pageName, shotsFolder, shotName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 } = require('./render.cjs');
 const { rootPath, PROFILE_PREFIX } = require('./profiles.cjs');
 
@@ -117,6 +117,29 @@ describe('shotsFolder', () => {
     assert.equal(queue.replace(/-[0-9a-f]{8}$/, ''), detail.replace(/-[0-9a-f]{8}$/, ''));
     assert.notEqual(queue, detail);
     assert.equal(shotsFolder('https://example.com/b/../a?view=queue'), queue);
+  });
+
+  test('a file: URL\'s query and fragment are part of the key; a plain path is its route-free URL', (t) => {
+    const dir = tempDir(t, 'shots-folder-route-');
+    const file = path.join(dir, 'proto.html');
+    fs.writeFileSync(file, '');
+    const url = pathToFileURL(file).href;
+    const folders = [`${url}?view=queue`, `${url}?view=detail`, `${url}#queue`, `${url}#detail`, url].map(shotsFolder);
+    assert.equal(new Set(folders).size, 5, folders.join(' '));
+    assert.equal(shotsFolder(file), shotsFolder(url));
+  });
+});
+
+describe('shotName', () => {
+  test('names every input that changes the picture: label, else the --eval, then --height, width, theme, tile', () => {
+    assert.equal(shotName({ base: 'p' }, 390, 'light'), 'p-390-light');
+    assert.equal(shotName({ base: 'p', label: 'tab2', eval: 'go(2)' }, 390, 'dark'), 'p-tab2-390-dark');
+    const one = shotName({ base: 'p', eval: 'go(1)' }, 390, 'light');
+    const two = shotName({ base: 'p', eval: 'go(2)' }, 390, 'light');
+    assert.match(one, /^p-eval-[0-9a-f]{6}-390-light$/);
+    assert.notEqual(one, two);
+    assert.equal(shotName({ base: 'p', height: 700 }, 390, 'light'), 'p-h700-390-light');
+    assert.equal(shotName({ base: 'p' }, 390, 'light', 'part2of3'), 'p-390-light-part2of3');
   });
 });
 
@@ -318,6 +341,19 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     assert.ok(shots.every((shot) => fs.existsSync(shot)));
   });
 
+  test('two runs of one page with different --eval and no --label write different shots', async (t) => {
+    const { page, out } = setupPage(t);
+    const printed = [];
+    for (const state of ["document.body.style.background = 'rgb(255, 0, 0)'", "document.body.style.background = 'rgb(0, 0, 255)'"]) {
+      const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', state, '--out', out, '--wait', '0']);
+      assert.equal(r.status, 0, r.stderr);
+      printed.push(r.stdout.split('\n')[0].split('  ')[0]);
+    }
+    assert.notEqual(printed[0], printed[1]);
+    assertColour(readPng(printed[0]).topLeft, [255, 0, 0], 'first state');
+    assertColour(readPng(printed[1]).topLeft, [0, 0, 255], 'second state');
+  });
+
   test('with no node_modules, shots go to a private folder of this user\'s in the temp folder', async (t) => {
     const { dir, page } = setupPage(t);
     const work = path.join(dir, 'work');
@@ -382,7 +418,12 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const page = `${pathToFileURL(path.join(dir, 'routed.html')).href}#overview`;
     const r = await render([page, '--widths', '390', '--eval', "location.hash = 'details'", '--timeout', '5', '--out', out, '--wait', '0']);
     assert.equal(r.status, 0, r.stderr);
-    for (const theme of ['light', 'dark']) assert.ok(fs.existsSync(path.join(out, `routed-390-${theme}.png`)), theme);
+    const shots = r.stdout.split('\n').map((line) => line.split('  ')[0]).filter((first) => !first.startsWith(' ') && first.endsWith('.png'));
+    assert.equal(shots.length, 2, r.stdout);
+    for (const [shot, theme] of shots.map((s, i) => [s, ['light', 'dark'][i]])) {
+      assert.match(path.basename(shot), new RegExp(`^routed-eval-[0-9a-f]{6}-390-${theme}\\.png$`));
+      assert.ok(fs.existsSync(shot), shot);
+    }
   });
 
   test('an HTTP error on the page itself fails the run with its status', async (t) => {

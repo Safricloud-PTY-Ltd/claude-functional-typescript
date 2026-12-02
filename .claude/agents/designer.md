@@ -128,8 +128,9 @@ node .claude/skills/design-preview/render.cjs contributions/in-progress/<id>/des
 
 - **Cover every screen and every state** the page has, at phone width (390) and desktop
   width (1280). A prototype with a screen or state switcher needs one run per screen and
-  state, with `--eval` to select it and `--label` to name the shots; runs of one page at the
-  same time overwrite each other's shots unless each has its own label. Use `--full` where the
+  state, with `--eval` to select it and `--label` to name the shots readably (without a
+  label, the code's hash goes in the name); two runs with the same page and options at the
+  same time write the same files, so run those one after another. Use `--full` where the
   first screenful isn't the whole screen. Both themes for at least the main screens.
 - **Read the output, then open the shots.** `OVERFLOW-X` means the page scrolls sideways,
   and only the line says by how much: the shot is cut at the viewport. `past the right edge`

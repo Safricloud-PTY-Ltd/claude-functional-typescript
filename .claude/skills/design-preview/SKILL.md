@@ -31,7 +31,7 @@ themes after it: a page that keeps its state there opens in the state it was lef
 | `--height <px>` | Viewport height. Default 844 up to 600px wide, else 800. |
 | `--themes light,dark` | `prefers-color-scheme` values to render. |
 | `--eval "<js>"` | Runs in the page after load, before the shot. Use it to pick a screen or a state in a prototype that has several. JavaScript with a `$` in it goes in single quotes. |
-| `--label <name>` | Added to the file names, so shots of different states don't overwrite each other. |
+| `--label <name>` | Added to the file names, to tell states apart by a name you can read. Without it, an `--eval` adds a short hash of its code instead. |
 | `--full` | The whole page as viewport-height tiles (at most 8), not just the first screenful. |
 | `--wait <ms>` | Settle time after load and after `--eval`. Default 400. |
 | `--timeout <s>` | The longest the page's load, an `--eval` or any other call while rendering may take before the run fails. Default 30, at most 120. The browser's start gets at least 90s whatever this says (a cold first start took 51s), and closing it takes up to 9s more. |
@@ -55,11 +55,18 @@ in, which git ignores. Without `node_modules`, a folder only this user can open 
 folder, `design-preview.shots[-<uid>]/<page>-<hash>/` (made 0700 and refused if it is anyone
 else's; failing that, a fresh folder for the run), so shots of unpublished pages aren't
 readable by others on a shared `/tmp`. `<page>` is the file's name, or a URL's host and
-path, and the shots are named after it. `<hash>` is 8 hex characters of the page's real path
-or its URL, so two efforts' `option-a.html` never share a folder. The paths printed by a run
-are its shots; the folder may also hold older shots of the same page, from an earlier run
-with more widths. Two runs of one page at the same time write the same paths unless each
-has its own `--label`, so run them one after another, or label them.
+path. `<hash>` is 8 hex characters of where the page really is: its real path with a
+`file:` URL's `?query` and `#fragment`, or its URL. So two efforts' `option-a.html` never
+share a folder, and neither do two screens of one prototype picked by its URL.
+
+A shot is named `<page>[-<label>][-eval-<hash>][-h<height>]-<width>-<theme>[-partNofM].png`:
+every input that changes the picture is in the name. Without `--label`, an `--eval` adds 6
+hex of its code, so two states of a page never write one file; `--label` is still the
+readable way to tell them apart. Labels are made safe for a file name (`a b` and `a/b` both
+become `a-b`), so give different states different labels. The paths printed by a run are its
+shots; the folder may also hold older shots of the same page, from an earlier run with more
+widths. Two runs with exactly the same page and options at the same time write the same
+paths, so run them one after another.
 
 ## Reading the output
 

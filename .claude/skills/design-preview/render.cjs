@@ -9,7 +9,8 @@
 //   --themes light,dark   prefers-color-scheme values (default light,dark)
 //   --eval <js>           run in the page after load and before the shot, to pick a screen
 //                         or a state, e.g. --eval "document.querySelector('#screen').value='admin'"
-//   --label <name>        added to the file names, to tell states apart (default: none)
+//   --label <name>        added to the file names, to tell states apart (default: none; an
+//                         --eval without a label adds 6 hex of its code instead)
 //   --full                capture the whole page as viewport-height tiles (at most 8), not
 //                         only the first screenful
 //   --wait <ms>           settle time after load and after --eval (default 400)
@@ -126,20 +127,39 @@ const pageName = (page) => {
 // The folder a page's shots go to by default: its readable name and a short hash of where it
 // really is (a file's real path, or the URL), so two efforts' `option-a.html` never share a
 // folder and one designer never opens the other's shots. The shots keep the readable name.
+// A file: URL's ?query and #fragment pick a screen in a prototype, so they are part of the
+// key: the browser is sent the whole URL. A plain path has none, and keys like the same file's
+// route-free file: URL.
 const shotsFolder = (page) => {
   const local = !isUrl(page) || /^file:/i.test(page);
-  const file = local ? path.resolve(isUrl(page) ? fileURLToPath(page) : page) : undefined;
-  let source = local ? file : new URL(page).href;
-  if (local) {
-    try {
-      source = fs.realpathSync.native(file);
-    } catch {
-      // A page that doesn't exist yet keeps its resolved path.
-    }
-    if (process.platform === 'win32') source = source.toLowerCase();
+  if (!local) return `${pageName(page)}-${shortHash(new URL(page).href, 8)}`;
+  const url = isUrl(page) ? new URL(page) : undefined;
+  const file = path.resolve(url ? fileURLToPath(url) : page);
+  let source = file;
+  try {
+    source = fs.realpathSync.native(file);
+  } catch {
+    // A page that doesn't exist yet keeps its resolved path.
   }
-  return `${pageName(page)}-${createHash('sha256').update(source).digest('hex').slice(0, 8)}`;
+  if (process.platform === 'win32') source = source.toLowerCase();
+  return `${pageName(page)}-${shortHash(`${source}${url?.search ?? ''}${url?.hash ?? ''}`, 8)}`;
 };
+
+const shortHash = (text, length) => createHash('sha256').update(text).digest('hex').slice(0, length);
+
+// A shot's file name, from every input that changes the picture besides the page: the label,
+// or, with --eval and no label, a short hash of the code (two states never share a name); an
+// explicit --height; the width, theme and tile. With the default height and no --eval, the
+// name is the page's, the width and the theme.
+const shotName = ({ base, label, eval: script, height }, width, theme, part) => [
+  base,
+  label,
+  label === undefined && script !== undefined ? `eval-${shortHash(script, 6)}` : undefined,
+  height === undefined ? undefined : `h${height}`,
+  width,
+  theme,
+  part,
+].filter((piece) => piece !== undefined && piece !== '').join('-');
 
 // The DevTools protocol over the browser's pipe: JSON messages ended by a NUL byte, written to
 // its fd 3 and read from its fd 4. Every call times out; the browser exiting fails them all.
@@ -513,7 +533,8 @@ const shootOne = async ({ cdp, tab, documentStatus }, { options, target, base, o
       captureBeyondViewport: true,
       clip: { x: 0, y: tile * height, width, height, scale: 1 },
     });
-    const name = [base, options.label, width, theme, tiles > 1 ? `part${tile + 1}of${tiles}` : undefined].filter(Boolean).join('-');
+    const name = shotName({ base, label: options.label, eval: options.eval, height: options.height }, width, theme,
+      tiles > 1 ? `part${tile + 1}of${tiles}` : undefined);
     const file = path.join(outDir, `${name}.png`);
     fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
     console.log(`${file.split(path.sep).join('/')}  ${width}x${height} ${theme}, page height ${measured.sh}px${describeOverflow(measured)}`);
@@ -569,7 +590,7 @@ const main = async (argv) => {
 };
 
 module.exports = {
-  browserCandidates, findBrowser, pageName, shotsFolder, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
+  browserCandidates, findBrowser, pageName, shotsFolder, shotName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 };
 
 if (require.main === module) {
