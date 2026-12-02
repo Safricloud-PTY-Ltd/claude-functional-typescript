@@ -166,9 +166,7 @@ function checkTurn(outdir, meta, n) {
   });
 }
 
-// A turn whose process died (its Bash task killed) wrote no file check. Resume takes it before
-// its own handoff snapshot, which would otherwise hide that turn's writes from every later
-// report. Taken late, it can also hold what the architect changed since; the mark says so.
+// The meta with the current turn's file check recorded as a turn that died (see recordDeath).
 const withDeadTurn = (meta, lines) => ({
   ...meta, audit: [...(meta.audit || []).filter((t) => t.turn !== meta.turns), { turn: meta.turns, lines, died: true }],
 });
@@ -285,10 +283,17 @@ const resumePrompt = (message, grant) => (grant.length === 0 ? message : [
   message, '', '===== ALLOWED FILES ADDED FOR THIS TURN (you may now also create or edit these) =====', ...grant,
 ].join('\n'));
 
+// The heading for a kept file check from an earlier turn.
+const keptHeading = (t) => (t.legacy
+  ? `## Turns 0 to ${t.turn}'s file check (kept from the earlier wrapper, cumulative since the brief started; its whole report is report-legacy.md)`
+  : t.died ? `## Turn ${t.turn}'s file check (kept; the turn died, so it was taken when that was found and may include later changes)`
+    : `## Turn ${t.turn}'s file check (kept)`);
+
 function report(outdir, meta, n, status, stdout) {
   const audit = meta.audit || [];
-  const lines = audit.find((t) => t.turn === n)?.lines || [];
-  const earlier = audit.filter((t) => t.turn < n).toSorted((p, q) => p.turn - q.turn);
+  const own = audit.find((t) => t.turn === n && !t.legacy);
+  const lines = own?.lines || [];
+  const earlier = audit.filter((t) => t.turn < n || (t.legacy && t.turn === n && !own)).toSorted((p, q) => p.turn - q.turn);
   const errors = codexErrors(stdout);
   const tierDropped = errors.some((e) => /service tier .* will be omitted/i.test(e));
   const speed = meta.tier ? `, ${meta.tier}${tierDropped ? ' (dropped by Codex; see errors)' : ''}` : '';
@@ -298,14 +303,10 @@ function report(outdir, meta, n, status, stdout) {
     `Thread: ${meta.threadId || 'unknown'}`,
     ...(errors.length ? ['', '## Codex errors', ...errors.map((e) => `- ${e}`)] : []),
     '',
-    n === 0 ? '## Files changed since the brief started' : `## Files changed in turn ${n}, since the resume handoff`,
+    (n === 0 ? '## Files changed since the brief started' : `## Files changed in turn ${n}, since the resume handoff`)
+      + (own?.died ? ' (the turn died: checked when that was found, so it may include later changes)' : ''),
     lines.length ? lines.join('\n') : '- none',
-    ...earlier.flatMap((t) => [
-      '',
-      t.died ? `## Turn ${t.turn}'s file check (kept; the turn died, so it was taken at the next resume and may include your handoff changes)`
-        : `## Turn ${t.turn}'s file check (kept)`,
-      t.lines.length ? t.lines.join('\n') : '- none',
-    ]),
+    ...earlier.flatMap((t) => ['', keptHeading(t), t.lines.length ? t.lines.join('\n') : '- none']),
     '',
     '## Codex report',
     fs.existsSync(lastFile) ? read(lastFile) : `(no final message; see ${path.join(outdir, `stderr-${n}.log`)})`,
@@ -329,15 +330,55 @@ const codexOrDie = () => findCodexJs() || die('codex CLI not found (npm i -g @op
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-function wait(outdir, seconds) {
+// The run's state on disk. The pid is read before the exit file: run() writes exit-<n> before its
+// process ends, so a gone pid with no exit file is a turn that died.
+function runState(outdir) {
   const meta = JSON.parse(read(path.join(outdir, 'meta.json')));
-  const exitFile = path.join(outdir, `exit-${meta.turns}`);
+  const gone = Boolean(meta.pid) && !alive(meta.pid);
+  const done = fs.existsSync(path.join(outdir, `exit-${meta.turns}`));
+  return { meta, done, died: gone && !done };
+}
+
+// A turn whose process died (its Bash task killed) wrote no file check. Take it the first time
+// the death is seen, by wait or by resume, against the turn's baseline, and write the turn's
+// report; once recorded it is kept, never recomputed. Returns the meta with it.
+function recordDeath(outdir, meta) {
+  const n = meta.turns;
+  if ((meta.audit || []).some((t) => t.turn === n && t.died)) return meta;
+  const next = withDeadTurn(meta, checkTurn(outdir, meta, n));
+  fs.writeFileSync(path.join(outdir, 'meta.json'), JSON.stringify(next, null, 2));
+  const text = report(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, '');
+  fs.writeFileSync(path.join(outdir, `report-${n}.md`), text);
+  fs.writeFileSync(path.join(outdir, 'report.md'), text);
+  return next;
+}
+
+// A run the earlier wrapper started has no meta.audit, and its report.md holds a file check
+// cumulative since the brief started. Before a resume overwrites report.md, it is copied to
+// report-legacy.md and its file check is kept as the audit of the turns it covered (all of them
+// when the last turn finished, all but the last when that one died).
+function importLegacy(meta, text, lastDone) {
+  const section = text.split(/\r?\n## /).find((s) => s.startsWith('Files changed since the brief started'));
+  const lines = section ? section.split(/\r?\n/).slice(1).filter((l) => l.startsWith('- ') && l !== '- none') : [];
+  const turn = lastDone ? meta.turns : meta.turns - 1;
+  return turn < 0 ? meta : { ...meta, audit: [{ turn, lines, legacy: true }] };
+}
+
+function wait(outdir, seconds) {
   const deadline = Date.now() + seconds * 1000;
-  while (!fs.existsSync(exitFile) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
-  if (!fs.existsSync(exitFile)) {
-    if (meta.pid && !alive(meta.pid)) { process.stdout.write(`${meta.briefId}: died (turn ${meta.turns}; pid ${meta.pid} gone, no exit file). Its Bash task was killed; start a fresh brief or resume if it has a thread id.\n`); process.exit(4); }
-    process.stdout.write(`${meta.briefId}: still running (turn ${meta.turns})\n`); process.exit(3);
+  let state = runState(outdir);
+  while (!state.done && !state.died && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
+    state = runState(outdir);
   }
+  const { meta } = state;
+  if (state.died) {
+    recordDeath(outdir, meta);
+    process.stdout.write(`${meta.briefId}: died (turn ${meta.turns}; pid ${meta.pid} gone, no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n`);
+    process.stdout.write(read(path.join(outdir, 'report.md')) + '\n');
+    process.exit(4);
+  }
+  if (!state.done) { process.stdout.write(`${meta.briefId}: still running (turn ${meta.turns})\n`); process.exit(3); }
   process.stdout.write(read(path.join(outdir, 'report.md')) + '\n');
 }
 
@@ -348,7 +389,7 @@ const hasStub = (rel) => { try { return read(path.join(ROOT, rel)).includes('@st
 
 module.exports = {
   findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
-  resumePrompt, withDeadTurn, codexErrors,
+  resumePrompt, withDeadTurn, importLegacy, codexErrors, snapshot,
 };
 
 const [cmd, ...a] = require.main === module ? process.argv.slice(2) : ['--required'];
@@ -378,14 +419,16 @@ if (cmd === '--required') {
 } else if (cmd === 'resume') {
   const [outdir, messageFile, addedFile] = a;
   if (!outdir || !messageFile) die('usage: resume <outdir> <message.md> [added.txt]');
-  const saved = JSON.parse(read(path.join(outdir, 'meta.json')));
-  if (!fs.existsSync(path.join(outdir, `exit-${saved.turns}`)) && !(saved.pid && !alive(saved.pid))) die(`${saved.briefId} is still running`);
+  const { meta: saved, done, died } = runState(outdir);
+  if (!done && !died) die(`${saved.briefId} is still running`);
   if (!saved.threadId) die(`${saved.briefId} has no Codex thread id to resume; start a fresh brief`);
   checkConfig({ ...roleConfig(saved.role), ...saved });
   const codexJs = codexOrDie();
   const added = addedFile ? parseList(read(addedFile)) : [];
-  const died = !fs.existsSync(path.join(outdir, `exit-${saved.turns}`));
-  const checked = died ? withDeadTurn(saved, checkTurn(outdir, saved, saved.turns)) : saved;
+  const legacyReport = path.join(outdir, 'report.md');
+  const imported = Array.isArray(saved.audit) || !fs.existsSync(legacyReport) ? saved : importLegacy(saved, read(legacyReport), done);
+  if (imported !== saved) fs.copyFileSync(legacyReport, path.join(outdir, 'report-legacy.md'));
+  const checked = died ? recordDeath(outdir, imported) : imported;
   const meta = mergeGrant({ ...checked, turns: saved.turns + 1 }, added, hasStub);
   // This turn's baseline: what the architect changed at handoff (a helper stub for a NEEDS, its
   // tests, a fixed contract) is not the run's doing.

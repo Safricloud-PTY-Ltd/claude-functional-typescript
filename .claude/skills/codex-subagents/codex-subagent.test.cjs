@@ -10,7 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
   findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
-  resumePrompt, withDeadTurn, codexErrors,
+  resumePrompt, withDeadTurn, importLegacy, codexErrors,
 } = require('./codex-subagent.cjs');
 const SCRIPT = path.join(__dirname, 'codex-subagent.cjs');
 
@@ -385,11 +385,20 @@ test("a turn that died keeps its file check through later resumes", (t) => {
   assert.deepEqual(meta().audit.map((x) => [x.turn, Boolean(x.died)]), [[0, false], [1, false]]);
 
   // Turn 2 is killed mid-turn after changing a file: its baseline holds the file's old hash, and
-  // its pid is gone with no exit-2.
+  // its pid is gone with no exit-2. wait sees the death, records the check and prints it.
   const dead = spawnSync(process.execPath, ['-e', '']).pid;
   const baseline = JSON.parse(fs.readFileSync(path.join(run, 'before-1.json'), 'utf8'));
   fs.writeFileSync(path.join(run, 'before-2.json'), JSON.stringify({ ...baseline, [changed]: 'hash before turn 2' }));
   fs.writeFileSync(path.join(run, 'meta.json'), JSON.stringify({ ...meta(), turns: 2, pid: dead }));
+  const w = cli(['wait', run, '30'], env);
+  assert.equal(w.status, 4, w.stderr);
+  assert.match(w.stdout, /died \(turn 2;/);
+  assert.match(w.stdout, new RegExp(`the turn died[^\\n]*\\n(- .*\\n)*- .*modified ${changed.replace(/\./g, '\\.')}`));
+  assert.ok(fs.existsSync(path.join(run, 'report-2.md')));
+
+  // Resume keeps what wait recorded: with the baseline now matching the tree, a recomputed check
+  // would no longer show the file.
+  fs.writeFileSync(path.join(run, 'before-2.json'), JSON.stringify(baseline));
   const r3 = resume(3);
   assert.equal(r3.status, 0, r3.stderr);
   const died = meta().audit.find((x) => x.turn === 2);
@@ -405,4 +414,58 @@ test("a turn that died keeps its file check through later resumes", (t) => {
   assert.match(section, /the turn died/);
   assert.match(section, new RegExp(`modified ${changed.replace(/\./g, '\\.')}`));
   assert.equal(report.split('\n## ').find((s) => s.startsWith('Files changed in turn 4')).includes(changed), false);
+});
+
+test('a turn 0 that died has no thread to resume, so wait keeps its file check for the fresh brief that replaces it', (t) => {
+  const changed = '.claude/skills/codex-subagents/SKILL.md';
+  const { snapshot } = require('./codex-subagent.cjs');
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', pid: dead });
+  fs.rmSync(path.join(run, 'exit-0'));
+  fs.writeFileSync(path.join(run, 'before.json'), JSON.stringify({ ...snapshot(), [changed]: 'hash before the run' }));
+  const w = cli(['wait', run, '30'], env);
+  assert.equal(w.status, 4, w.stderr);
+  assert.match(w.stdout, new RegExp(`Files changed since the brief started \\(the turn died[^\\n]*\\n(- .*\\n)*- .*modified ${changed.replace(/\./g, '\\.')}`));
+  const meta = JSON.parse(fs.readFileSync(path.join(run, 'meta.json'), 'utf8'));
+  assert.deepEqual(meta.audit.map((x) => [x.turn, x.died]), [[0, true]]);
+  const r = cli(['resume', run, file('answer.md', 'go on')], env);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /no Codex thread id/);
+  assert.match(fs.readFileSync(path.join(run, 'report-0.md'), 'utf8'), new RegExp(`modified ${changed.replace(/\./g, '\\.')}`));
+});
+
+// What main's wrapper left on disk: no audit, stubbed, tier or per-turn reports; a report.md whose
+// file check is cumulative since the brief started.
+const LEGACY_REPORT = [
+  '# I-billing-2.1 (implementor, gpt-6-astra, medium) — turn 0, codex exit 0',
+  'Thread: t1',
+  '',
+  '## Files changed since the brief started',
+  `- ok      modified ${A}`,
+  `- CHECK   created ${HELPER} — STRAY — in billing's territory but not in this brief's allowed list`,
+  '',
+  '## Codex report',
+  'I-billing-2.1: NEEDS roundMinor',
+].join('\n');
+
+test('importLegacy keeps the old cumulative check for the turns it covered', () => {
+  const meta = { briefId: 'I-billing-2.1', turns: 1 };
+  assert.deepEqual(importLegacy(meta, LEGACY_REPORT, true).audit, [{ turn: 1, lines: LEGACY_REPORT.split('\n').slice(4, 6), legacy: true }]);
+  assert.equal(importLegacy(meta, LEGACY_REPORT, false).audit[0].turn, 0);
+  assert.equal(importLegacy({ turns: 0 }, LEGACY_REPORT, false).audit, undefined);
+  assert.deepEqual(importLegacy(meta, LEGACY_REPORT.replace(/- ok[^\n]*\n- CHECK[^\n]*/, '- none'), true).audit[0].lines, []);
+});
+
+test("resuming a run from main's on-disk format archives its report and keeps its file check in later reports", (t) => {
+  const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 0, threadId: 't1' };
+  const { run, file, env } = fakeRun(t, legacyMeta);
+  fs.writeFileSync(path.join(run, 'report.md'), LEGACY_REPORT);
+  const r = cli(['resume', run, file('answer.md', 'Use roundMinor.')], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(path.join(run, 'report-legacy.md'), 'utf8'), LEGACY_REPORT);
+  const meta = JSON.parse(fs.readFileSync(path.join(run, 'meta.json'), 'utf8'));
+  assert.deepEqual(meta.audit.map((x) => [x.turn, Boolean(x.legacy)]), [[0, true], [1, false]]);
+  const report = fs.readFileSync(path.join(run, 'report.md'), 'utf8');
+  assert.match(report, /## Turns 0 to 0's file check \(kept from the earlier wrapper[^\n]*\n- ok {6}modified .*lineTotal\.ts\n- CHECK {3}created .*roundMinor\.ts/);
+  assert.match(report, /## Files changed in turn 1, since the resume handoff/);
 });

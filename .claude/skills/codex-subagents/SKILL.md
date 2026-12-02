@@ -40,10 +40,16 @@ still holds; only the way a brief is dispatched changes.
   down, and on Windows a console window flashed on every brief; the foreground launcher ran a
   real brief with no window (2026-10-28). `wait` blocks up to nine minutes per call and can be
   called again; exit 3 means still
-  running, exit 4 means the run's process died (its Bash task was killed) with no result, so
-  start a fresh brief or resume it. A resume first takes the dead turn's file check, against
-  that turn's baseline, and keeps it marked as died. Taken that late, it also holds anything you
-  changed since, so read it with that in mind.
+  running, exit 4 means the run's process died (its Bash task was killed) with no result. `wait`
+  returns as soon as it sees the pid gone. It takes the dead turn's file check against that
+  turn's baseline, keeps it in `meta.json` marked as died, writes it to `report.md` and
+  `report-<n>.md`, and prints it. Resolve its lines as for any report before you start a fresh
+  brief or resume it; a fresh brief is the only way on from a dead turn 0, which has no thread
+  to resume. A resume keeps that check, and takes it itself if no `wait` saw the death. Taken
+  after the death, it also holds anything that changed since, yours included.
+  A run started by the older wrapper (no per-turn checks in `meta.json`) keeps its report too:
+  the first resume copies it to `report-legacy.md` and shows its file check, which covers every
+  turn so far, in each later report.
 
 ## Dispatching a brief
 
