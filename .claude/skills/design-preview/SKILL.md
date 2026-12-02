@@ -18,6 +18,11 @@ With no options it writes four PNGs of the first screenful: 390px and 1280px wid
 dark. It prints each file's path with what it measured. Open each one with the Read tool,
 which shows images.
 
+An option's value is the next word (`--widths 390`, not `--widths=390`) and never starts with
+`--`. `args.cjs` holds this grammar, and the designer's Bash fence reads commands with it too.
+Each width and theme is loaded in a fresh tab, so a page whose `--eval` changes the URL's
+`#fragment` renders the same way in every combination.
+
 | Option | What it does |
 | :-- | :-- |
 | `--widths 390,1280` | One set of shots per viewport width, 200 to 4000. |
@@ -36,8 +41,10 @@ designer can't set it, because its fence refuses an environment prefix.
 
 **The designer** runs this script and nothing else through Bash, as one simple command on a
 local page with the options above except `--out`; a hook holds it to that shape and refuses
-a URL as the page (`designer.md`, **Looking at a page**). Every other agent may render a
-URL, and use `--out` and `DESIGN_BROWSER` as it likes.
+a URL as the page (`designer.md`, **Looking at a page**). The main session (the
+orchestrator, or a solo architect) and architects may also render a URL where the browser
+has its sandbox, and use `--out` and `DESIGN_BROWSER`. Test-writers and implementors can't
+run the script: the hooks allow their Bash no `node`.
 
 ## Where the shots go
 

@@ -298,6 +298,36 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
     assert.ok(fs.existsSync(path.join(dir, 'design-preview-notes')) && fs.existsSync(path.join(dir, 'design-preview-notes.txt')));
   });
 
+  test('a hash-routed page whose --eval changes the fragment renders in both themes', async (t) => {
+    const { dir, out } = setupPage(t);
+    fs.writeFileSync(path.join(dir, 'routed.html'), FIXTURE.replace('<body>', '<body><section id="overview">o</section><section id="details">d</section>'));
+    const page = `${pathToFileURL(path.join(dir, 'routed.html')).href}#overview`;
+    const r = await render([page, '--widths', '390', '--eval', "location.hash = 'details'", '--timeout', '5', '--out', out, '--wait', '0']);
+    assert.equal(r.status, 0, r.stderr);
+    for (const theme of ['light', 'dark']) assert.ok(fs.existsSync(path.join(out, `routed-390-${theme}.png`)), theme);
+  });
+
+  test('an HTTP error on the page itself fails the run with its status', async (t) => {
+    const { out } = setupPage(t);
+    const server = http.createServer((request, response) => {
+      response.writeHead(request.url === '/broken' ? 500 : 404, { 'content-type': 'text/html' }).end('<p>error page</p>');
+    });
+    server.on('connection', (socket) => socket.unref());
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    server.unref();
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    for (const [route, status] of [['/missing', 404], ['/broken', 500]]) {
+      const url = `http://127.0.0.1:${server.address().port}${route}`;
+      const r = await render([url, '--widths', '390', '--themes', 'light', '--out', out, '--wait', '0']);
+      assert.equal(r.status, 1, `${route}: ${r.stdout}`);
+      // Where the browser can't have its sandbox, a page from the network is refused first.
+      assert.match(r.stderr, new RegExp(`render: (${url.replace(/[.]/g, '\\.')} answered HTTP ${status}|refused: )`), route);
+    }
+  });
+
   test('a server that never answers fails the run at --timeout, without a crash', async (t) => {
     const { dir, out } = setupPage(t);
     // Unref'd, server and sockets, so that a failing run can't keep the test process alive.

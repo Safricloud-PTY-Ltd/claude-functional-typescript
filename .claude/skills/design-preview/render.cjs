@@ -365,63 +365,82 @@ const describeOverflow = (measured) => {
   return measured.out.length > 0 ? `  past the right edge (cut off, unless inside a sideways scroller): ${past}` : '';
 };
 
-// Loads the page once per width and theme, puts it in its state, measures it, and writes the
-// shots. Returns whether every load had a viewport meta tag.
-const shoot = async (cdp, { options, target, base, outDir }) => {
+// Opens a fresh tab and returns a send bound to it, and a close for it.
+const openTab = async (cdp) => {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params, timeoutMs) => cdp.send(method, params, { sessionId, timeoutMs });
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Network.enable');
+  return { send, close: () => cdp.send('Target.closeTarget', { targetId }).catch(() => {}) };
+};
+
+// Loads the page once per width and theme, puts it in its state, measures it, and writes the
+// shots. Each width and theme gets a fresh tab, so each load is a whole new document: in a
+// tab reused after an --eval that changed the URL's #fragment, going back to the page's own
+// fragment would be a jump within the document, which fires no load event (review of #46).
+// Returns whether every load had a viewport meta tag.
+const shoot = async (cdp, { options, target, base, outDir }) => {
   const documentStatus = new Map();
   cdp.on(({ method, params }) => {
     if (method === 'Network.responseReceived' && params.type === 'Document') documentStatus.set(params.requestId, params.response.status);
   });
   let meta = true;
   for (const width of options.widths) {
-    const height = options.height ?? (width <= 600 ? 844 : 800);
     for (const theme of options.themes) {
-      // mobile: false lays the page out at exactly `width`. With mobile: true a page with no
-      // viewport meta tag is laid out 980px wide and the shot is a crop of it, and an Artifact
-      // page has no such tag in its file: its host adds one when it publishes.
-      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
-      await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
-      const loaded = cdp.once('Page.loadEventFired', options.timeout * 1000);
-      const navigation = await send('Page.navigate', { url: target });
-      // Otherwise the shot would be of the browser's error page, and the run would exit 0.
-      if (navigation.errorText) throw new Error(`could not load ${target}: ${navigation.errorText}`);
-      await loaded;
-      const status = documentStatus.get(navigation.loaderId);
-      if (status >= 400) throw new Error(`${target} answered HTTP ${status}`);
-      await send('Runtime.evaluate', { expression: 'document.fonts.ready.then(() => true)', awaitPromise: true });
-      await sleep(options.wait);
-      if (options.eval !== undefined) {
-        const ran = await send('Runtime.evaluate', { expression: options.eval, awaitPromise: true }).catch((error) => {
-          throw new Error(`--eval did not settle: ${error.message}`);
-        });
-        if (ran.exceptionDetails) throw new Error(`--eval threw: ${ran.exceptionDetails.exception?.description ?? ran.exceptionDetails.text}`);
-        await sleep(options.wait);
+      const tab = await openTab(cdp);
+      try {
+        meta = (await shootOne({ cdp, send: tab.send, documentStatus }, { options, target, base, outDir, width, theme })) && meta;
+      } finally {
+        await tab.close();
       }
-      const measured = JSON.parse((await send('Runtime.evaluate', { expression: MEASURE, returnByValue: true })).result.value);
-      meta = meta && measured.meta;
-      const pages = Math.max(1, Math.ceil(measured.sh / height));
-      const tiles = options.full ? Math.min(MAX_TILES, pages) : 1;
-      for (let tile = 0; tile < tiles; tile += 1) {
-        const shot = await send('Page.captureScreenshot', {
-          format: 'png',
-          captureBeyondViewport: true,
-          clip: { x: 0, y: tile * height, width, height, scale: 1 },
-        });
-        const name = [base, options.label, width, theme, tiles > 1 ? `part${tile + 1}of${tiles}` : undefined].filter(Boolean).join('-');
-        const file = path.join(outDir, `${name}.png`);
-        fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
-        console.log(`${file.split(path.sep).join('/')}  ${width}x${height} ${theme}, page height ${measured.sh}px${describeOverflow(measured)}`);
-      }
-      if (options.full && pages > MAX_TILES) console.log(`  (page is taller than ${MAX_TILES} screens; the rest was not captured)`);
     }
   }
   return meta;
+};
+
+// One width and theme in a fresh tab: load, state, measure, shots. Returns whether the page
+// had a viewport meta tag.
+const shootOne = async ({ cdp, send, documentStatus }, { options, target, base, outDir, width, theme }) => {
+  const height = options.height ?? (width <= 600 ? 844 : 800);
+  // mobile: false lays the page out at exactly `width`. With mobile: true a page with no
+  // viewport meta tag is laid out 980px wide and the shot is a crop of it, and an Artifact
+  // page has no such tag in its file: its host adds one when it publishes.
+  await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
+  const loaded = cdp.once('Page.loadEventFired', options.timeout * 1000);
+  const navigation = await send('Page.navigate', { url: target });
+  // Otherwise the shot would be of the browser's error page, and the run would exit 0.
+  if (navigation.errorText) throw new Error(`could not load ${target}: ${navigation.errorText}`);
+  await loaded;
+  const status = documentStatus.get(navigation.loaderId);
+  if (status >= 400) throw new Error(`${target} answered HTTP ${status}`);
+  await send('Runtime.evaluate', { expression: 'document.fonts.ready.then(() => true)', awaitPromise: true });
+  await sleep(options.wait);
+  if (options.eval !== undefined) {
+    const ran = await send('Runtime.evaluate', { expression: options.eval, awaitPromise: true }).catch((error) => {
+      throw new Error(`--eval did not settle: ${error.message}`);
+    });
+    if (ran.exceptionDetails) throw new Error(`--eval threw: ${ran.exceptionDetails.exception?.description ?? ran.exceptionDetails.text}`);
+    await sleep(options.wait);
+  }
+  const measured = JSON.parse((await send('Runtime.evaluate', { expression: MEASURE, returnByValue: true })).result.value);
+  const pages = Math.max(1, Math.ceil(measured.sh / height));
+  const tiles = options.full ? Math.min(MAX_TILES, pages) : 1;
+  for (let tile = 0; tile < tiles; tile += 1) {
+    const shot = await send('Page.captureScreenshot', {
+      format: 'png',
+      captureBeyondViewport: true,
+      clip: { x: 0, y: tile * height, width, height, scale: 1 },
+    });
+    const name = [base, options.label, width, theme, tiles > 1 ? `part${tile + 1}of${tiles}` : undefined].filter(Boolean).join('-');
+    const file = path.join(outDir, `${name}.png`);
+    fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
+    console.log(`${file.split(path.sep).join('/')}  ${width}x${height} ${theme}, page height ${measured.sh}px${describeOverflow(measured)}`);
+  }
+  if (options.full && pages > MAX_TILES) console.log(`  (page is taller than ${MAX_TILES} screens; the rest was not captured)`);
+  return measured.meta;
 };
 
 const printHelp = () => {
