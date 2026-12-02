@@ -199,17 +199,44 @@ const waitForExit = (child, ms) =>
     });
   });
 
+// Run by a detached node on Linux and macOS: argv is this run's process id and the browser's
+// process group. Once the run is gone, it kills the whole group and exits; it also exits once
+// the group is gone. A run killed outright can't close its browser, and Chrome on macOS left 4
+// processes running 10s after its pipe closed (CI, 2026-12-02), so this doesn't rely on the pipe.
+const WATCHDOG = `const [run, group] = process.argv.slice(1).map(Number);
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const timer = setInterval(() => {
+  if (alive(-group) && alive(run)) return;
+  clearInterval(timer);
+  try { process.kill(-group, 'SIGKILL'); } catch {}
+}, 500);`;
+
+const isPosix = process.platform !== 'win32';
+
 // Starts the browser on a fresh profile, in the private profile folder (profiles.cjs) when
-// there is one, else in a folder of its own in the temp folder, which no sweep touches.
-// close() asks it to quit, kills it if it doesn't, and removes the profile; it is safe to
-// call more than once.
+// there is one, else in a folder of its own in the temp folder, which no sweep touches. On
+// Linux and macOS the browser leads its own process group, watched by WATCHDOG; on Windows
+// node's job object already ends it with the run. close() asks it to quit, kills it (its
+// whole group on Linux and macOS) if it doesn't, and removes the profile; it is safe to call
+// more than once.
 const launch = ({ browserPath, timeoutMs, root }, extraArgs) => {
   const profile = root === undefined ? fs.mkdtempSync(path.join(os.tmpdir(), 'design-preview-')) : makeProfile(root);
   const args = ['--headless', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
     '--no-default-browser-check', '--disable-gpu', '--hide-scrollbars', '--disable-extensions', '--mute-audio',
-    '--disable-dev-shm-usage', ...extraArgs, 'about:blank'];
-  const child = spawn(browserPath, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+    '--disable-dev-shm-usage', '--disable-crash-reporter', ...extraArgs, 'about:blank'];
+  const child = spawn(browserPath, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: isPosix });
   if (root !== undefined && child.pid !== undefined) markBrowser(profile, child.pid);
+  if (isPosix && child.pid !== undefined) {
+    spawn(process.execPath, ['-e', WATCHDOG, String(process.pid), String(child.pid)], { detached: true, stdio: 'ignore' }).unref();
+  }
+  const kill = () => {
+    try {
+      if (isPosix) process.kill(-child.pid, 'SIGKILL');
+      else child.kill('SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  };
   let tail = '';
   child.stderr.on('data', (data) => {
     tail = `${tail}${data}`.slice(-1500);
@@ -221,7 +248,7 @@ const launch = ({ browserPath, timeoutMs, root }, extraArgs) => {
       if (!(await waitForExit(child, 0))) {
         await cdp.send('Browser.close', {}, { timeoutMs: 3000 }).catch(() => {});
         if (!(await waitForExit(child, 3000))) {
-          child.kill('SIGKILL');
+          kill();
           await waitForExit(child, 3000);
         }
       }

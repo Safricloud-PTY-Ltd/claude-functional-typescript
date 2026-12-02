@@ -97,8 +97,11 @@ Each run starts its own headless browser on a fresh profile, in a folder of its 
 temp folder (`design-preview.profiles`, with the user id on Linux and macOS), and closes
 it, and the profile, when it ends. A run that is killed or hangs ends the same way:
 
-- The protocol runs over a pipe, so a browser whose node process dies exits. On Windows,
-  node's job object ends it too.
+- The protocol runs over a pipe, so a browser whose node process dies can see the pipe close
+  and exit. That isn't relied on: on Linux and macOS the browser leads its own process group,
+  and a small watchdog kills the whole group, helpers included, within a second of the run's
+  node process dying (Chrome on macOS left 4 processes 10s after its pipe closed, in CI). On
+  Windows, node's job object ends the browser with the run.
 - Every browser call has a timeout (`--timeout`), so a hung page or `--eval` fails the run
   instead of holding a browser open.
 - A run whose parent process exits stops within a second. On Linux and macOS the parent is

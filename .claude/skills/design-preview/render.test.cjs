@@ -387,6 +387,47 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
     assert.ok(await until(() => browserProcesses(marker) === 0, 10000), `${browserProcesses(marker)} browser processes outlived the run`);
   });
 
+  // A browser that ignores its pipe closing and has a helper process, as Chrome on macOS did
+  // in CI: the watchdog, not the browser, must end both when the run is killed outright.
+  test('a run killed outright takes down a browser that ignores its closed pipe, helpers included',
+    { skip: process.platform === 'win32' ? 'Linux and macOS: on Windows node\'s job object ends the browser' : false }, async (t) => {
+      const { dir, page, out } = setupPage(t);
+      const fake = path.join(dir, 'fake-browser.sh');
+      fs.writeFileSync(fake, [
+        '#!/bin/sh',
+        'for a in "$@"; do case "$a" in --user-data-dir=*) dir="${a#--user-data-dir=}";; esac; done',
+        'sleep 300 &',
+        'echo $! > "$dir/helper.pid"',
+        'echo $$ > "$dir/browser.pid"',
+        'exec sleep 301',
+      ].join('\n'), { mode: 0o755 });
+      const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir, DESIGN_BROWSER: fake };
+      const child = spawn(process.execPath, [SCRIPT, page, '--widths', '390', '--themes', 'light', '--out', out], { env, stdio: 'ignore' });
+      const pids = () => {
+        const root = rootPath(dir);
+        const profile = fs.existsSync(root) ? fs.readdirSync(root).find((n) => n.startsWith(PROFILE_PREFIX)) : undefined;
+        const read = (name) => Number(fs.readFileSync(path.join(root, profile, name), 'utf8'));
+        try {
+          return profile === undefined ? [] : [read('browser.pid'), read('helper.pid')];
+        } catch {
+          return [];
+        }
+      };
+      const isAlive = (pid) => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (error) {
+          return error.code === 'EPERM';
+        }
+      };
+      assert.ok(await until(() => pids().length === 2, 10000), 'the fake browser never started');
+      const started = pids();
+      t.after(() => started.forEach((pid) => { try { process.kill(pid, 'SIGKILL'); } catch {} }));
+      child.kill('SIGKILL');
+      assert.ok(await until(() => !started.some(isAlive), 5000), `still running: ${started.filter(isAlive).join(', ')}`);
+    });
+
   const posixOnly = process.platform === 'win32'
     ? 'POSIX only: on Windows the parent is node or a bash stub (measured by hand, see SKILL.md)'
     : false;
