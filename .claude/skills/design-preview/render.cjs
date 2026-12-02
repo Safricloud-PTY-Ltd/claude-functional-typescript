@@ -48,6 +48,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
+const { parseArgs, isUrl, isLocalPage } = require('./args.cjs');
 
 const PROFILE_PREFIX = 'design-preview-';
 const STALE_PROFILE_MS = 60 * 60 * 1000;
@@ -58,43 +59,6 @@ const NO_BROWSER = 'no Chrome, Edge or Chromium found; install one, or set DESIG
 
 const usageError = (message) => Object.assign(new Error(message), { usage: true });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const isWhole = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
-const isUrl = (page) => /^(https?|file):/i.test(page);
-
-const parseArgs = (argv) => {
-  const options = { widths: [390, 1280], themes: ['light', 'dark'], wait: 400, timeout: 30, full: false, help: false };
-  const rest = [...argv];
-  while (rest.length > 0) {
-    const arg = rest.shift();
-    const value = () => {
-      if (rest.length === 0) throw usageError(`${arg} needs a value`);
-      const next = rest.shift();
-      if (arg !== '--eval' && next.startsWith('--')) throw usageError(`${arg} needs a value, not ${next}`);
-      return next;
-    };
-    if (arg === '--widths') options.widths = value().split(',').map(Number);
-    else if (arg === '--height') options.height = Number(value());
-    else if (arg === '--themes') options.themes = value().split(',');
-    else if (arg === '--eval') options.eval = value();
-    else if (arg === '--label') options.label = value().replace(/[^A-Za-z0-9_-]/g, '-');
-    else if (arg === '--wait') options.wait = Number(value());
-    else if (arg === '--timeout') options.timeout = Number(value());
-    else if (arg === '--out') options.out = value();
-    else if (arg === '--full') options.full = true;
-    else if (arg === '--help' || arg === '-h') options.help = true;
-    else if (arg.startsWith('-')) throw usageError(`unknown option ${arg}`);
-    else if (options.page === undefined) options.page = arg;
-    else throw usageError(`one page at a time (got ${options.page} and ${arg})`);
-  }
-  if (options.help) return options;
-  if (options.page === undefined) throw usageError('usage: render.cjs <page.html | url> [options]; --help lists them');
-  if (!options.widths.every((w) => isWhole(w, 200, 4000))) throw usageError('--widths takes whole numbers from 200 to 4000, comma-separated');
-  if (options.height !== undefined && !isWhole(options.height, 200, 4000)) throw usageError('--height takes a whole number from 200 to 4000');
-  if (!options.themes.every((t) => t === 'light' || t === 'dark')) throw usageError('--themes takes light and dark, comma-separated');
-  if (!isWhole(options.wait, 0, 60000)) throw usageError('--wait takes whole milliseconds from 0 to 60000');
-  if (!isWhole(options.timeout, 1, 120)) throw usageError('--timeout takes whole seconds from 1 to 120');
-  return options;
-};
 
 // Every place a browser is looked for, in order: Chrome, then Edge, then Chromium.
 const browserCandidates = ({ platform, env, home }) => {
@@ -306,7 +270,7 @@ const UNSANDBOXED_ARGS = ['--no-sandbox', '--proxy-server=127.0.0.1:9', '--proxy
 // Why a page can't be rendered without the sandbox, or undefined when it can: only a local
 // file may be, never a page from the network.
 const unsandboxedRefusal = (page, reason) => {
-  if (!isUrl(page) || /^file:/i.test(page)) return undefined;
+  if (isLocalPage(page)) return undefined;
   return `refused: ${page} is not a local file, and the browser can only run without its sandbox here (${reason}). `
     + 'Pages from the network are never rendered unsandboxed. Save the page to a local .html file and render that '
     + 'path, or run as a non-root user on a machine where the Chrome sandbox starts.';
@@ -482,7 +446,9 @@ const printHelp = () => {
 };
 
 const main = async (argv) => {
-  const options = parseArgs(argv);
+  const parsed = parseArgs(argv);
+  if (!parsed.ok) throw usageError(parsed.error);
+  const { options } = parsed;
   if (options.help) return printHelp();
   if (!isUrl(options.page) && !fs.existsSync(options.page)) throw usageError(`${options.page} does not exist`);
   const browserPath = findBrowser();
@@ -521,7 +487,7 @@ const main = async (argv) => {
 };
 
 module.exports = {
-  parseArgs, browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
+  browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
 };
 
 if (require.main === module) {

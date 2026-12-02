@@ -1,5 +1,6 @@
-// Tests for render.cjs: its arguments, the browser search, the profile sweep, and real renders
-// of a small page in whichever Chrome, Edge or Chromium the machine has.
+// Tests for render.cjs: the browser search, the profile sweep, the command line, and real
+// renders of a small page in whichever Chrome, Edge or Chromium the machine has. Its argument
+// parser is args.cjs, tested in args.test.cjs.
 //   node --test .claude/skills/design-preview/render.test.cjs
 // With no browser the render tests skip, and say so. CI sets DESIGN_PREVIEW_REQUIRE_BROWSER=1,
 // which turns a missing browser into a failure.
@@ -14,7 +15,7 @@ const zlib = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const {
-  parseArgs, browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
+  browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
 } = require('./render.cjs');
 
 const SCRIPT = path.join(__dirname, 'render.cjs');
@@ -36,52 +37,6 @@ const render = (args, options = {}) =>
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('close', (status) => resolve({ status, stdout, stderr }));
   });
-
-describe('parseArgs', () => {
-  test('defaults to phone and desktop width, both themes, the first screenful', () => {
-    assert.deepEqual(parseArgs(['page.html']), {
-      page: 'page.html', widths: [390, 1280], themes: ['light', 'dark'], wait: 400, timeout: 30, full: false, help: false,
-    });
-  });
-
-  test('reads every option, and makes the label safe for a file name', () => {
-    const options = parseArgs(['p.html', '--widths', '320,768', '--height', '700', '--themes', 'dark', '--eval', 'go()',
-      '--label', 'step 2/a', '--full', '--wait', '0', '--timeout', '5', '--out', 'shots']);
-    assert.deepEqual(options, {
-      page: 'p.html', widths: [320, 768], height: 700, themes: ['dark'], eval: 'go()', label: 'step-2-a',
-      full: true, wait: 0, timeout: 5, out: 'shots', help: false,
-    });
-  });
-
-  test('lets --eval take code that starts with dashes, and no other option', () => {
-    assert.equal(parseArgs(['p.html', '--eval', '--i']).eval, '--i');
-    assert.throws(() => parseArgs(['p.html', '--label', '--full']), /--label needs a value, not --full/);
-  });
-
-  test('--help needs no page', () => {
-    assert.equal(parseArgs(['--help']).help, true);
-  });
-
-  for (const [args, message] of [
-    [[], /usage: render\.cjs/],
-    [['a.html', 'b.html'], /one page at a time/],
-    [['a.html', '--bogus'], /unknown option --bogus/],
-    [['a.html', '-x'], /unknown option -x/],
-    [['a.html', '--widths'], /--widths needs a value/],
-    [['a.html', '--widths', '100'], /--widths takes whole numbers from 200 to 4000/],
-    [['a.html', '--widths', '390,wide'], /--widths takes whole numbers/],
-    [['a.html', '--widths', '390.5'], /--widths takes whole numbers/],
-    [['a.html', '--height', '50'], /--height takes a whole number from 200 to 4000/],
-    [['a.html', '--themes', 'sepia'], /--themes takes light and dark/],
-    [['a.html', '--wait', '-1'], /--wait takes whole milliseconds/],
-    [['a.html', '--timeout', '0'], /--timeout takes whole seconds from 1 to 120/],
-    [['a.html', '--timeout', '121'], /--timeout takes whole seconds/],
-  ]) {
-    test(`refuses ${JSON.stringify(args)} as a usage error`, () => {
-      assert.throws(() => parseArgs(args), (error) => error.usage === true && message.test(error.message));
-    });
-  }
-});
 
 describe('browserCandidates', () => {
   test('on Windows: Chrome, then Edge, then Chromium, in each program folder', () => {
