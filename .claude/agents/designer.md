@@ -141,13 +141,16 @@ node .claude/skills/design-preview/render.cjs contributions/in-progress/<id>/des
 - **Bash runs the render script and nothing else.** A hook allows your Bash only as one
   simple command `node .claude/skills/design-preview/render.cjs <args>`: no environment
   prefix, no `;`, `&&`, `||`, `|`, `&`, redirection, `$` or backquote outside single quotes,
-  no newline, and no `--out`. The page is a local file, your own page in your folder: a URL
-  (`http:`, `https:` or any other scheme) is refused. Only the skill's options are accepted (`--widths`, `--height`,
-  `--themes`, `--eval`, `--label`, `--wait`, `--timeout`, `--full`, `--help`), each followed
-  by its value as the next word (`--widths 390`, not `--widths=390`), and no value may start
-  with `-`. Unquoted `( )`, globs, brace lists and a leading `~` are refused too, so quote
-  any argument that has them; JavaScript in `--eval` that contains `$` goes in single
-  quotes. The refusal says what it refused. The hook holds a solo designer too. So `--out`
+  no newline, and no `--out`. The page is a local file, your own page in your folder, given
+  as a path or a `file:///` URL: an `http:`, `https:` or other URL, a network path and a
+  `file:` URL naming another machine are refused. Only the skill's options are accepted
+  (`--widths`, `--height`, `--themes`, `--eval`, `--label`, `--wait`, `--timeout`, `--full`,
+  `--help`), each followed by its value as the next word (`--widths 390`, not
+  `--widths=390`), and no value may start with `--`; the hook reads the command with the
+  script's own parser (`args.cjs`), so it and the script agree on every word. Words are split
+  only on spaces, tabs and newlines. Unquoted `( )`, globs, brace lists and a leading `~` are
+  refused too, so quote any argument that has them; JavaScript in `--eval` that contains `$`
+  goes in single quotes. The refusal says what it refused. The hook holds a solo designer too. So `--out`
   and `DESIGN_BROWSER` are not yours, though the skill documents them for other agents: your
   shots go where the skill says (`node_modules/.cache/design-preview/`, or the temp folder
   where there is no `node_modules`), never into your folder. Write files with Write and

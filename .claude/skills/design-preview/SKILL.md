@@ -21,7 +21,9 @@ which shows images.
 An option's value is the next word (`--widths 390`, not `--widths=390`) and never starts with
 `--`. `args.cjs` holds this grammar, and the designer's Bash fence reads commands with it too.
 Each width and theme is loaded in a fresh tab, so a page whose `--eval` changes the URL's
-`#fragment` renders the same way in every combination.
+`#fragment` loads afresh in every combination. The tabs share one browser profile, though, so
+`localStorage` and cookies that the page or an `--eval` sets can carry into the widths and
+themes after it: a page that keeps its state there opens in the state it was left in.
 
 | Option | What it does |
 | :-- | :-- |
@@ -91,7 +93,8 @@ its own `--eval` and `--label`.
 
 ## It leaves no browser behind
 
-Each run starts its own headless browser on a fresh profile in the temp folder and closes
+Each run starts its own headless browser on a fresh profile, in a folder of its own under the
+temp folder (`design-preview.profiles`, with the user id on Linux and macOS), and closes
 it, and the profile, when it ends. A run that is killed or hangs ends the same way:
 
 - The protocol runs over a pipe, so a browser whose node process dies exits. On Windows,
@@ -103,7 +106,9 @@ it, and the profile, when it ends. A run that is killed or hangs ends the same w
   runs the command alone (the table's first row). Claude Code's Bash tool wraps every
   command, so there the parent is a bash stub that outlives a killed shell, and the timeout
   is the bound, as in the table's second row.
-- A profile left by a run killed outright is removed by a later run once it is an hour old.
+- A profile left by a run killed outright is removed by a later run once it is an hour old
+  and the processes its marker names are gone. The sweep looks only in that folder, and
+  touches nothing else in the temp folder.
 
 Measured on 2026-12-02, Windows 11, Node 24.19, counting browser processes by the private
 temp folder in their command lines. The run under test hung in `--eval`, the worst case.

@@ -163,9 +163,10 @@ const connectPipe = (child, stderrTail, defaultTimeoutMs) => {
       pending.set(id, { method, done: settle(resolve), fail: settle(reject) });
       child.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
     });
-  // Waits for one event. The promise is marked handled at once, because a caller awaits it
-  // only after other calls: a rejection in between must not crash the run past its finally.
-  const once = (method, timeoutMs) => {
+  // Waits for one event from one tab's session (a tab just closed can still send one). The
+  // promise is marked handled at once, because a caller awaits it only after other calls: a
+  // rejection in between must not crash the run past its finally.
+  const once = (method, timeoutMs, sessionId) => {
     const waiting = new Promise((resolve, reject) => {
       const finish = (settle, value) => {
         clearTimeout(timer);
@@ -174,7 +175,7 @@ const connectPipe = (child, stderrTail, defaultTimeoutMs) => {
         settle(value);
       };
       const listener = (message) => {
-        if (message.method === method) finish(resolve, message.params);
+        if (message.method === method && message.sessionId === sessionId) finish(resolve, message.params);
       };
       const fail = (error) => finish(reject, error);
       const timer = setTimeout(() => fail(new Error(`timed out after ${timeoutMs / 1000}s waiting for ${method}`)), timeoutMs);
@@ -373,7 +374,7 @@ const openTab = async (cdp) => {
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Network.enable');
-  return { send, close: () => cdp.send('Target.closeTarget', { targetId }).catch(() => {}) };
+  return { send, sessionId, close: () => cdp.send('Target.closeTarget', { targetId }).catch(() => {}) };
 };
 
 // Loads the page once per width and theme, puts it in its state, measures it, and writes the
@@ -391,7 +392,7 @@ const shoot = async (cdp, { options, target, base, outDir }) => {
     for (const theme of options.themes) {
       const tab = await openTab(cdp);
       try {
-        meta = (await shootOne({ cdp, send: tab.send, documentStatus }, { options, target, base, outDir, width, theme })) && meta;
+        meta = (await shootOne({ cdp, tab, documentStatus }, { options, target, base, outDir, width, theme })) && meta;
       } finally {
         await tab.close();
       }
@@ -402,14 +403,15 @@ const shoot = async (cdp, { options, target, base, outDir }) => {
 
 // One width and theme in a fresh tab: load, state, measure, shots. Returns whether the page
 // had a viewport meta tag.
-const shootOne = async ({ cdp, send, documentStatus }, { options, target, base, outDir, width, theme }) => {
+const shootOne = async ({ cdp, tab, documentStatus }, { options, target, base, outDir, width, theme }) => {
+  const { send } = tab;
   const height = options.height ?? (width <= 600 ? 844 : 800);
   // mobile: false lays the page out at exactly `width`. With mobile: true a page with no
   // viewport meta tag is laid out 980px wide and the shot is a crop of it, and an Artifact
   // page has no such tag in its file: its host adds one when it publishes.
   await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
-  const loaded = cdp.once('Page.loadEventFired', options.timeout * 1000);
+  const loaded = cdp.once('Page.loadEventFired', options.timeout * 1000, tab.sessionId);
   const navigation = await send('Page.navigate', { url: target });
   // Otherwise the shot would be of the browser's error page, and the run would exit 0.
   if (navigation.errorText) throw new Error(`could not load ${target}: ${navigation.errorText}`);

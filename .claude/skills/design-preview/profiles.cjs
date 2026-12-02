@@ -8,12 +8,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ROOT_NAME = 'design-preview-profiles';
+// Not `design-preview-...`: an older render.cjs swept every hour-old `design-preview-*` entry in
+// the temp folder, and a copy of it still running somewhere must not take this folder too.
+const ROOT_NAME = 'design-preview.profiles';
 const PROFILE_PREFIX = 'profile-';
 const MARKER = '.design-preview-profile';
 
 // The private folder for this user's profiles under tmp. On POSIX, where /tmp is shared, the
-// name carries the user id.
+// name carries the user id and the folder's owner and mode are checked. On Windows the temp
+// folder is the user's own (%TEMP%); one pointed at a shared folder isn't defended against.
 const rootPath = (tmp) => {
   const uid = process.getuid?.();
   return path.join(tmp, uid === undefined ? ROOT_NAME : `${ROOT_NAME}-${uid}`);
@@ -29,7 +32,12 @@ const profileRoot = (tmp) => {
   } catch (error) {
     if (error.code !== 'EEXIST') return undefined;
   }
-  const stat = fs.lstatSync(root);
+  let stat;
+  try {
+    stat = fs.lstatSync(root);
+  } catch {
+    return undefined;
+  }
   if (!stat.isDirectory()) return undefined;
   const uid = process.getuid?.();
   if (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o022) !== 0)) return undefined;
@@ -73,7 +81,13 @@ const readMarker = (profile, now) => {
 // Removes the profiles in root that a run killed outright left: marked, older than maxAgeMs,
 // and with every marked process gone. Best effort; returns how many went. alive is for tests.
 const sweepProfiles = (root, now, maxAgeMs, alive = isAlive) => {
-  const stale = fs.readdirSync(root).filter((name) => {
+  let names;
+  try {
+    names = fs.readdirSync(root);
+  } catch {
+    return 0;
+  }
+  const stale = names.filter((name) => {
     if (!name.startsWith(PROFILE_PREFIX)) return false;
     const marker = readMarker(path.join(root, name), now);
     return marker !== undefined && marker.age > maxAgeMs && !marker.ids.some(alive);
