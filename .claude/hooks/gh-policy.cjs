@@ -194,12 +194,18 @@ function shortFlags(word, values) {
 
 // The words gh reads as options: up to a standalone `--` (after it, search terms such as
 // `-workflow` are arguments), and without the word a short flag takes as its value when the
-// cluster ends on it (`-l -w` is the label -w). A long option's value is still read as a word,
-// which can only refuse a read, never pass one.
+// cluster ends on it (`-l -w` is the label -w). pflag hands a value-taking long option the next
+// word whatever it is, so a `--` right after a long option written without `=` may be its value
+// (`--label -- --web` opens a browser): the words after that `--` are read on. A long option's
+// value is read as a word too. Both can only refuse a read, never pass one.
 function optionWords(args, values) {
   const out = [];
-  for (let k = 0; k < args.length && args[k] !== '--'; k += 1) {
+  for (let k = 0; k < args.length; k += 1) {
     const w = args[k];
+    if (w === '--') {
+      if (k > 0 && /^--[^=]+$/.test(args[k - 1])) continue;
+      break;
+    }
     out.push(w);
     if (/^-[^-]/.test(w) && shortFlags(w, values).length === w.length - 2 && values.includes(w[w.length - 1])) k += 1;
   }

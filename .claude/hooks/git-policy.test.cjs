@@ -120,7 +120,10 @@ test('a short flag that takes a value takes the rest of its cluster: -lworkflow 
   for (const command of ['gh issue list -w', 'gh issue list -wlbug', 'gh issue view 3 -cw', 'gh pr view 3 -cwR o/r', 'gh workflow view ci -yw',
     'gh issue list -w -- x', 'gh search issues -w -- term',
     // The long --web is refused on every read, so one a later gh adds it to can't open a browser.
-    'gh run list --web', 'gh cache list --web', 'gh cache list --web=true', 'gh status --web']) {
+    'gh run list --web', 'gh cache list --web', 'gh cache list --web=true', 'gh status --web',
+    // pflag gives a value-taking long option the next word whatever it is: here `--` is the
+    // label, not the end of the options, and the flags after it are read (gh 2.89.0).
+    'gh issue list --label -- --web', 'gh pr list --search -- --web', 'gh issue list --label -- -w', 'gh issue list -l -- --web']) {
     refused(ask('architect', command), /opens a browser/, command);
   }
   for (const command of ['gh auth status -t', 'gh auth status -at', 'gh auth status -ath github.com']) {
