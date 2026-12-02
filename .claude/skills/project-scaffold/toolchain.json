@@ -1,0 +1,31 @@
+{
+  "$comment": "What a project bootstrapped from assets/ installs. bootstrap.cjs reads it, and so the skill's procedure and CI's bootstrap job install the same list. A spec without a range takes the newest release old enough for pnpm-workspace.yaml's minimumReleaseAge. SKILL.md, Versions, says why each range is there.",
+  "devDependencies": [
+    "typescript@6",
+    "@typescript/native-preview",
+    "@types/node@^24",
+    "eslint",
+    "@eslint/js",
+    "typescript-eslint",
+    "eslint-config-prettier",
+    "prettier",
+    "eslint-plugin-functional",
+    "eslint-plugin-jsdoc",
+    "eslint-plugin-import-x",
+    "eslint-import-resolver-typescript",
+    "@ninoseki/eslint-plugin-neverthrow",
+    "vitest",
+    "@vitest/coverage-v8",
+    "fast-check",
+    "dependency-cruiser",
+    "knip",
+    "lefthook",
+    "@stryker-mutator/core",
+    "@stryker-mutator/vitest-runner"
+  ],
+  "gitHooks": "lefthook",
+  "packages": {
+    "shared": ["neverthrow"],
+    "app": ["neverthrow", "zod"]
+  }
+}
