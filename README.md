@@ -3,7 +3,7 @@
 A scaffold for building functional TypeScript with Claude Code, delivered by one command.
 
 It is not a library and not an application. It is the harness — six agents, a set of write
-and git guards, and four skills — that turns Claude Code into a team that writes contracts first,
+and git guards, and five skills — that turns Claude Code into a team that writes contracts first,
 tests second, and implementations last, in a codebase where failures are values and I/O is
 kept at the edge.
 
@@ -159,7 +159,7 @@ project. Two things follow from that:
   writes.
 - **The hooks, the Codex and review scripts, the render script, the bootstrap and the asset
   configs have tests, run with node's own runner**: `node .github/scripts/run-tests.mjs` runs
-  every tracked `*.test.cjs`/`*.test.mjs` under `.claude/` and `bin/`. Several spawn `bash`, so
+  every tracked `*.test.cjs`/`*.test.mjs` under `.claude/`, `bin/` and `.github/`. Several spawn `bash`, so
   run them from the shell the hooks use. On Windows that is Git Bash: from PowerShell, `bash`
   can resolve to WSL's. CI (`.github/workflows/ci.yml`) runs them on Linux, macOS and Windows.
 
