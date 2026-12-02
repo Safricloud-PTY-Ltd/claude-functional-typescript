@@ -1,10 +1,14 @@
 // Checks what `npm pack` put in the package: every tracked file the installer needs, none of the
-// local-only paths, and (off Windows) the executable bit on every file git marks executable.
+// local-only paths, nothing else untracked, and (off Windows) the executable bit on every file git
+// marks executable.
 //   npm pack --json --pack-destination <dir> > pack.json
 //   node .github/scripts/verify-pack.mjs pack.json
 // Run from the checkout that was packed. Exits 1 with every failure listed.
 import { readFileSync } from 'node:fs';
 import { PAYLOAD, isExecutableMode, isLocalOnly, localOnly, trackedFiles } from './payload.mjs';
+
+/** Root files npm packs whatever `files` says. */
+const NPM_ALWAYS = /^(package\.json|readme(\.[^/]*)?|licen[cs]e(\.[^/]*)?)$/i;
 
 /**
  * Reads the one package's entry from `npm pack --json` output.
@@ -30,6 +34,9 @@ const findFailures = (files, root) => {
   const excluded = localOnly(root);
   const missing = [...tracked.keys()].filter((path) => !files.has(path));
   const leaked = [...files.keys()].filter((path) => isLocalOnly(path, excluded));
+  const stray = [...files.keys()].filter(
+    (path) => !tracked.has(path) && !isLocalOnly(path, excluded) && !NPM_ALWAYS.test(path),
+  );
   const notExecutable =
     process.platform === 'win32'
       ? []
@@ -40,6 +47,7 @@ const findFailures = (files, root) => {
   return [
     ...missing.map((path) => `missing from the package: ${path}`),
     ...leaked.map((path) => `local-only path in the package: ${path}`),
+    ...stray.map((path) => `untracked file in the package: ${path}`),
     ...notExecutable.map((path) => `executable in git, not in the package: ${path}`),
   ];
 };

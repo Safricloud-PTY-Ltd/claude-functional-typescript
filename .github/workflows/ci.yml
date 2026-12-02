@@ -1,26 +1,26 @@
 name: ci
 
-# This repo's own CI: the harness under .claude/, the installer in bin/, and the project the
-# scaffold builds. The scaffold's assets carry a different ci.yml, for the projects it builds.
+# This repo's own CI: the harness under .claude/ and the installer in bin/. scaffold.yml builds a
+# project from the scaffold. The scaffold's assets carry a different ci.yml, for the projects it
+# builds.
 #
 # A PR stays in draft through its review loop and CI runs once, when it is marked ready
 # (ready_for_review); pushes to a ready PR run it again, pushes to a draft don't. To run it on a
-# draft branch: gh workflow run ci.yml --ref <branch>. The weekly run catches the toolchain
-# drifting under an unchanged scaffold: the bootstrap job installs the newest releases.
+# draft branch: gh workflow run ci.yml --ref <branch>.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
-  schedule:
-    - cron: '17 5 * * 1'
 
 permissions:
   contents: read
 
+# A newer push to a PR cancels its older run. Every other run has a group of its own: in a shared
+# group GitHub drops a pending run when another queues, cancel-in-progress or not.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Git Bash on Windows: the shell the hooks run under there, and the one whose `bash` node spawns.
@@ -69,9 +69,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       # From inside assets/, so prettier takes the assets' own .prettierrc.json and
-      # .prettierignore, as a project built from them does. Pinned: a new prettier can reformat,
-      # and that should arrive as a deliberate bump here, not a red PR. The bootstrap job checks
-      # the same files with the newest prettier.
+      # .prettierignore, as a project built from them does. Pinned, so this verdict changes only
+      # when this file or the assets do; scaffold.yml checks the same files with the newest
+      # prettier, which is where a reformatting release shows.
       - name: prettier --check on the scaffold's assets
         working-directory: .claude/skills/project-scaffold/assets
         run: npx --yes prettier@3.9.10 --check .
@@ -82,13 +82,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      # This repo's workflows and the ones the scaffold ships to every project it builds.
+      # Every workflow here and every one the scaffold ships to the projects it builds, found by
+      # glob so a new one is linted without an edit. Composite actions are outside actionlint.
       - name: actionlint
-        run: >-
-          docker run --rm -v "$PWD:/repo" -w /repo
-          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
-          -color .github/workflows/ci.yml .claude/skills/project-scaffold/assets/.github/workflows/ci.yml
-          .claude/skills/project-scaffold/assets/.github/workflows/nightly.yml
+        run: |
+          shopt -s nullglob
+          files=(.github/workflows/*.yml .github/workflows/*.yaml .claude/skills/project-scaffold/assets/.github/workflows/*.yml .claude/skills/project-scaffold/assets/.github/workflows/*.yaml)
+          if [ ${#files[@]} -lt 2 ]; then echo "::error::found ${#files[@]} workflow(s) to lint"; exit 1; fi
+          printf 'linting %s\n' "${files[@]}"
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -color "${files[@]}"
 
   install:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -136,45 +140,12 @@ jobs:
           (cd "$RUNNER_TEMP/empty" && npx --yes --package "$tarball" -- create-functional-typescript "$RUNNER_TEMP/packed")
           node .github/scripts/verify-install.mjs "$RUNNER_TEMP/packed"
       # The README's own command, at this run's commit: npm fetches it from GitHub, packs it and
-      # runs its bin. On a PR the commit is the merge commit the checkout above also holds.
+      # runs its bin. On a PR the commit is the merge commit the checkout above also holds, so the
+      # comparison is like for like. Re-running an old PR run after a later push can fail here,
+      # because GitHub has moved the merge ref on: push again or dispatch instead.
       - name: Install with npx github:, as a user does
+        env:
+          SPEC: github:${{ github.repository }}#${{ github.sha }}
         run: |
-          (cd "$RUNNER_TEMP/empty" && npx --yes --allow-git=all "github:${{ github.repository }}#${{ github.sha }}" "$RUNNER_TEMP/github")
+          (cd "$RUNNER_TEMP/empty" && npx --yes --allow-git=all "$SPEC" "$RUNNER_TEMP/github")
           node .github/scripts/verify-install.mjs "$RUNNER_TEMP/github"
-
-  bootstrap:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      # The pnpm the assets pin, which is also the one pnpm switches to inside the project.
-      - uses: pnpm/action-setup@v6
-        with:
-          package_json_file: .claude/skills/project-scaffold/assets/package.json
-      # Outside the checkout: inside a work tree it would skip git init, and check's no-stubs
-      # step would search this repo instead.
-      - name: Build a project from the scaffold
-        run: node .claude/skills/project-scaffold/bootstrap.cjs --name scaffold-ci --target "$RUNNER_TEMP/scaffold"
-      - name: The toolchain versions this run resolved
-        working-directory: ${{ runner.temp }}/scaffold
-        run: pnpm list --recursive --depth 0
-      # The user's first commit fires lefthook's pre-commit on every file, and tracks them, so
-      # that check's git grep for stubs searches something.
-      - name: First commit, through the installed git hooks
-        working-directory: ${{ runner.temp }}/scaffold
-        run: |
-          grep -q lefthook .git/hooks/pre-commit
-          git add -A
-          git -c user.name=ci -c user.email=ci@example.invalid commit --quiet -m 'chore: bootstrap'
-      - name: pnpm check
-        working-directory: ${{ runner.temp }}/scaffold
-        run: pnpm check
-      - name: pnpm coverage
-        working-directory: ${{ runner.temp }}/scaffold
-        run: pnpm coverage

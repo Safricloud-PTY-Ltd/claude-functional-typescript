@@ -17,15 +17,21 @@ import { join, relative, sep } from 'node:path';
 import { PAYLOAD, isExecutableMode, trackedFiles } from './payload.mjs';
 
 /**
- * Lists every file under a directory, depth first.
+ * Lists everything under a directory that the payload could account for.
  *
  * @param dir - Absolute directory.
- * @returns Slash-separated paths relative to `dir`.
+ * @returns Slash-separated paths relative to `dir`: every entry that isn't a directory (files,
+ * and symlinks, which the payload has none of), and every empty directory with a trailing `/`,
+ * so an empty leaked `.claude/locks/` still shows.
  */
 const walk = (dir) =>
   readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => relative(dir, join(entry.parentPath, entry.name)).split(sep).join('/'));
+    .map((entry) => [entry, join(entry.parentPath, entry.name)])
+    .filter(([entry, abs]) => !entry.isDirectory() || readdirSync(abs).length === 0)
+    .map(([entry, abs]) => {
+      const rel = relative(dir, abs).split(sep).join('/');
+      return entry.isDirectory() ? `${rel}/` : rel;
+    });
 
 /**
  * Compares the installed files with the tracked payload.
