@@ -6,7 +6,7 @@
 // exactly one shape:
 //
 //   node .claude/skills/design-preview/render.cjs <page> [--widths|--height|--themes|--eval|
-//                                                 --label|--wait <value>] [--full] [--help]
+//                                                 --label|--wait|--timeout <value>] [--full] [--help]
 //
 // one simple command: no environment prefix (DESIGN_BROWSER=x would choose the program the
 // script runs), no ; && || | & ( ), no redirection, no newline or other control character, and
@@ -22,8 +22,8 @@ const path = require('node:path');
 const { fromShell } = require('./territory.cjs');
 
 const SCRIPT = ['.claude', 'skills', 'design-preview', 'render.cjs'];
-const FLAGS = new Set(['--widths', '--height', '--themes', '--eval', '--label', '--wait', '--full', '--help', '-h']);
-const SHAPE = '`node .claude/skills/design-preview/render.cjs <page> [--widths ..] [--height ..] [--themes ..] [--eval \'<js>\'] [--label ..] [--wait ..] [--full]`';
+const FLAGS = new Set(['--widths', '--height', '--themes', '--eval', '--label', '--wait', '--timeout', '--full', '--help', '-h']);
+const SHAPE = '`node .claude/skills/design-preview/render.cjs <page> [--widths ..] [--height ..] [--themes ..] [--eval \'<js>\'] [--label ..] [--wait ..] [--timeout ..] [--full]`';
 // Control characters other than tab: a newline would start a second command.
 const CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/;
 

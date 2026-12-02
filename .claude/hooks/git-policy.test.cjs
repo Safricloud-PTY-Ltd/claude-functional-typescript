@@ -11,7 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const HOOKS = ['guard-git.sh', 'git-policy.cjs', 'gh-policy.cjs', 'designer-policy.cjs', 'territory.cjs'];
+const HOOKS = ['guard-git.sh', 'git-policy.cjs', 'gh-policy.cjs', 'designer-policy.cjs', 'worker-policy.cjs', 'territory.cjs'];
 const SCRIPT = '.claude/skills/design-preview/render.cjs';
 
 // A fake project: the hooks under .claude/hooks, run from CLAUDE_PROJECT_DIR as in a session.
@@ -22,14 +22,14 @@ HOOKS.forEach((f) => fs.copyFileSync(path.join(__dirname, f), path.join(ROOT, '.
 const DESIGN = path.join(ROOT, 'contributions', 'in-progress', '2026-12-02-x', 'design');
 fs.mkdirSync(DESIGN, { recursive: true });
 
-// Runs the policy for one Bash command. `who` is an agent type, or 'main' for the main session.
-function ask(who, command, { cwd = ROOT, id = `a-${who}`, through = 'node' } = {}) {
-  const input = { tool_name: 'Bash', tool_input: { command }, cwd };
+// Runs the policy for one command. `who` is an agent type, or 'main' for the main session.
+function ask(who, command, { cwd = ROOT, id = `a-${who}`, through = 'node', tool = 'Bash', root = ROOT } = {}) {
+  const input = { session_id: 's', hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, cwd };
   if (who !== 'main') Object.assign(input, { agent_type: who }, id ? { agent_id: id } : {});
   const [cmd, args] = through === 'bash'
-    ? ['bash', [path.join(ROOT, '.claude', 'hooks', 'guard-git.sh')]]
-    : ['node', [path.join(ROOT, '.claude', 'hooks', 'git-policy.cjs')]];
-  return spawnSync(cmd, args, { input: JSON.stringify(input), env: { ...process.env, CLAUDE_PROJECT_DIR: ROOT }, encoding: 'utf8' });
+    ? ['bash', [path.join(root, '.claude', 'hooks', 'guard-git.sh')]]
+    : ['node', [path.join(root, '.claude', 'hooks', 'git-policy.cjs')]];
+  return spawnSync(cmd, args, { input: JSON.stringify(input), env: { ...process.env, CLAUDE_PROJECT_DIR: root }, encoding: 'utf8' });
 }
 const allowed = (r, what) => assert.equal(r.status, 0, `${what}: ${r.stderr}`);
 function refused(r, pattern, what) {
@@ -151,7 +151,7 @@ const page = 'contributions/in-progress/2026-12-02-x/design/option-a.html';
 test('#41: a designer runs the render script, quoted --eval included, as a sub-agent or alone', () => {
   const commands = [
     `${render} ${page}`,
-    `${render} ${page} --widths 390,1280 --themes light,dark --height 900 --label admin --wait 800 --full`,
+    `${render} ${page} --widths 390,1280 --themes light,dark --height 900 --label admin --wait 800 --timeout 60 --full`,
     `${render} ${page} --eval "document.querySelector('#screen').click()" --label screen-2`,
     `${render} ${page} --eval 'document.body.dataset.state = "$open"'`,
     `${render} https://example.com/a --widths 390`,
@@ -193,6 +193,7 @@ test('#41: everything else a designer runs is refused, with the reason and the o
     // Where files go, and flags the guard doesn't list.
     [`${render} ${page} --out /tmp/shots`, /no --out/], [`${render} ${page} --out=/tmp/shots`, /no --out/],
     [`${render} ${page} --eval --out`, /no --out/], [`${render} ${page} -o x`, /flags here are/], [`${render} ${page} --browser /bin/sh`, /flags here are/],
+    [`${render} ${page} --timeout=5`, /flags here are/], [`${render} ${page} >&2shots.txt`, /operator/],
   ];
   for (const [command, pattern] of cases) {
     refused(ask('designer', command), pattern, JSON.stringify(command));
@@ -205,13 +206,108 @@ test('#41: the script path resolves against the hook\'s cwd, so a copy in the de
   allowed(ask('designer', `node ../../../../${SCRIPT} option-a.html`, { cwd: DESIGN }), 'climbing to the real script');
 });
 
-test('#41: the fence is the designer\'s alone', () => {
-  for (const who of ['main', 'architect', 'implementor', 'Explore']) allowed(ask(who, 'sed -n 1p design.md && ls | head'), who);
+test('#41: the designer\'s fence is its own: the main session, an architect and Explore keep their shell', () => {
+  for (const who of ['main', 'architect', 'Explore']) allowed(ask(who, 'sed -n 1p design.md && ls | head'), who);
 });
 
 test('Windows: the script may be named in Git Bash\'s /c/... spelling', { skip: process.platform !== 'win32' }, () => {
   const shell = path.join(ROOT, ...SCRIPT.split('/')).replace(/^([A-Za-z]):\\/, (_, d) => `/${d.toLowerCase()}/`).split('\\').join('/');
   allowed(ask('designer', `node ${shell} ${page}`), shell);
+});
+
+test('PowerShell is refused to every sub-agent and to a designer, and left to the main session', () => {
+  for (const who of ['architect', 'git-manager', 'test-writer', 'implementor', 'Explore', 'designer']) {
+    for (const command of ['Get-Date', 'git status', "& ('g'+'it') commit -m x"]) {
+      refused(ask(who, command, { tool: 'PowerShell' }), /PowerShell is the main session's/, `${who}: ${command}`);
+    }
+  }
+  refused(ask('designer', 'Get-Date', { tool: 'PowerShell', id: null }), /PowerShell/, 'a solo designer');
+  allowed(ask('main', 'git push --force origin main', { tool: 'PowerShell' }), 'the main session');
+  allowed(ask('orchestrator', 'Get-Date', { tool: 'PowerShell', id: null }), 'a session started with --agent orchestrator');
+});
+
+test('a tool the guard does not know is refused to a sub-agent and left to the main session', () => {
+  refused(ask('architect', 'x', { tool: 'Shell' }), /the Shell tool is the main session's/, 'architect');
+  allowed(ask('main', 'x', { tool: 'Shell' }), 'main');
+});
+
+test('Monitor: refused to a designer, test-writer and implementor; judged as Bash for the rest', () => {
+  for (const who of ['designer', 'test-writer', 'implementor']) refused(ask(who, 'ls', { tool: 'Monitor' }), /Monitor is not the/, who);
+  allowed(ask('architect', 'git status --short', { tool: 'Monitor' }), 'architect read');
+  refused(ask('architect', 'git push origin HEAD', { tool: 'Monitor' }), /is not allowed here/, 'architect push');
+  refused(ask('Explore', 'gh issue close 3', { tool: 'Monitor' }), /changes GitHub state/, 'Explore write');
+  const noCommand = spawnSync('node', [path.join(ROOT, '.claude', 'hooks', 'git-policy.cjs')], {
+    input: JSON.stringify({ tool_name: 'Monitor', tool_input: { server: 's', tool: 't' }, agent_id: 'a', agent_type: 'architect' }),
+    env: { ...process.env, CLAUDE_PROJECT_DIR: ROOT }, encoding: 'utf8',
+  });
+  refused(noCommand, /no command the guard can read/, 'a Monitor with no command');
+  allowed(ask('main', 'git push origin main', { tool: 'Monitor' }), 'the main session');
+});
+
+test('read-only git may not write a file or run a program', () => {
+  for (const command of ['git diff --output=x.patch', 'git log -p --output x.txt', 'git show --outp=x HEAD', 'git log --ou=x',
+    'git grep -Onode x', 'git grep -nO x', 'git grep --open-files-in-pager=node x', 'git grep --open=node x', 'git archive -o x.zip HEAD']) {
+    refused(ask('architect', command), /writes a file or runs a program|is not allowed here/, command);
+  }
+  for (const command of ['git log --oneline -5', 'git grep -n x', 'git diff --stat', 'git diff -- --output=x', 'git log --output-indicator-new=+']) {
+    allowed(ask('implementor', command), command);
+  }
+});
+
+test('request-review.sh: only the git manager runs it; others may name it to git or bash -n', () => {
+  const script = '.claude/skills/pr-review/request-review.sh';
+  for (const command of [script, `${script} 3`, `bash ${script} 3`, `sh ${script}`, `bash -n ${script} && ${script} 3`,
+    `git diff -- ${script}; bash ${script}`, `. ${script}`, `source ${script}`, `GIT_PAGER=${script} git log`, `bash -x ${script}`]) {
+    refused(ask('architect', command), /the git manager's job/, command);
+  }
+  for (const command of [`bash -n ${script}`, `sh -n ${script}`, `git diff -- ${script}`, `git log --oneline -- ${script}`]) {
+    allowed(ask('architect', command), command);
+  }
+  allowed(ask('git-manager', `bash ${script} 3`), 'the git manager');
+});
+
+test('request-review.sh: the architect whose territory holds it may stage and commit it', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'git-policy-review-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repo, encoding: 'utf8' });
+  fs.mkdirSync(path.join(repo, '.claude', 'hooks'), { recursive: true });
+  HOOKS.forEach((f) => fs.copyFileSync(path.join(__dirname, f), path.join(repo, '.claude', 'hooks', f)));
+  fs.mkdirSync(path.join(repo, '.claude', 'skills', 'pr-review'), { recursive: true });
+  fs.mkdirSync(path.join(repo, '.claude', 'territories'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.claude', 'territories', 'codex'), 'agent a-architect\n.claude/skills/pr-review/*\n');
+  fs.writeFileSync(path.join(repo, '.claude', 'territories', 'other'), 'agent a-other\n.claude/skills/other/*\n');
+  const script = '.claude/skills/pr-review/request-review.sh';
+  fs.writeFileSync(path.join(repo, ...script.split('/')), '#!/bin/sh\n');
+  git('init', '-q'); git('add', '.'); git('commit', '-q', '-m', 'init');
+  fs.writeFileSync(path.join(repo, ...script.split('/')), '#!/bin/sh\necho changed\n');
+  const as = (id, command) => spawnSync('node', [path.join(repo, '.claude', 'hooks', 'git-policy.cjs')], {
+    input: JSON.stringify({ tool_name: 'Bash', tool_input: { command }, cwd: repo, agent_id: id, agent_type: 'architect' }),
+    env: { ...process.env, CLAUDE_PROJECT_DIR: repo }, encoding: 'utf8',
+  });
+  allowed(as('a-architect', `git add -- ${script}`), 'add, own territory');
+  allowed(as('a-architect', `git commit -m "fix(pr-review): x" -- ${script}`), 'commit, own territory');
+  refused(as('a-other', `git add -- ${script}`), /outside your territory/, 'add, another territory');
+  refused(as('a-architect', `git add -- ${script} && ${script} 3`), /the git manager's job/, 'add, then run it');
+});
+
+test('the main session passes on bash and grep alone, so a broken policy never blocks it', (t) => {
+  const broken = fs.mkdtempSync(path.join(os.tmpdir(), 'git-policy-broken-'));
+  t.after(() => fs.rmSync(broken, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(broken, '.claude', 'hooks'), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, 'guard-git.sh'), path.join(broken, '.claude', 'hooks', 'guard-git.sh'));
+  fs.writeFileSync(path.join(broken, '.claude', 'hooks', 'git-policy.cjs'), 'this is not javascript (\n');
+  allowed(ask('main', 'git status', { through: 'bash', root: broken }), 'main Bash');
+  allowed(ask('main', 'Get-Date', { through: 'bash', root: broken, tool: 'PowerShell' }), 'main PowerShell');
+  allowed(ask('orchestrator', 'Get-Date', { through: 'bash', root: broken, tool: 'PowerShell', id: null }), 'main as --agent orchestrator');
+  // Everyone else is blocked, with node's own error above the guard's line.
+  for (const [who, id] of [['architect', 'a-1'], ['designer', null]]) {
+    const r = ask(who, 'git status', { through: 'bash', root: broken, id });
+    assert.equal(r.status, 2, `${who} was allowed`);
+    assert.match(r.stderr, /guard-git: the git policy failed to run/, who);
+  }
+  // Input that isn't a hook's goes to the policy, which can't read it, and is blocked.
+  const odd = spawnSync('bash', [path.join(broken, '.claude', 'hooks', 'guard-git.sh')], { input: '', env: { ...process.env, CLAUDE_PROJECT_DIR: broken }, encoding: 'utf8' });
+  assert.equal(odd.status, 2, 'empty input');
 });
 
 test('the bash wrapper passes the policy\'s verdicts through', () => {
