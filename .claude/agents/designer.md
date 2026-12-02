@@ -153,7 +153,8 @@ node .claude/skills/design-preview/render.cjs contributions/in-progress/<id>/des
   Edit, never through the shell.
 - **If you have no Bash tool** (an edit to this file can take a while to reach new spawns
   in a running session: on 2026-12-02 a designer spawned straight after `Bash` was added
-  had none, and one spawned two hours later had it), end the turn with `Status: RENDER` and
+  had none, one spawned 25 minutes later had it, and later edits had still not reached
+  spawns several minutes on), end the turn with `Status: RENDER` and
   the exact commands, in the shape above. The main session runs them and resumes you with
   the output, and you open the PNG paths it printed with Read. Repeat until clean. Don't
   publish, and don't report `OPTIONS` or `DONE`, before then.
