@@ -50,6 +50,7 @@ CLAUDE.md                     your project's instructions to Claude — fill in 
     project-scaffold/         the toolchain, plus the configs it installs, in assets/
     pr-review/                Codex or Claude pull-request review on request, and the script that asks
     codex-subagents/          test-writers and implementors on Codex (GPT) instead of Claude, with a file check
+    design-preview/           renders a page in headless Chrome so the designer looks before the owner does
 ```
 
 Nothing else is copied. The scaffold's own working files — this README, `bin/`,
@@ -152,10 +153,11 @@ project. Two things follow from that:
   (and this repo's) says `"type": "module"`; as a `.js` file it would load as ESM, `require`
   would be undefined, and every guard would fail closed, blocking all git and all sub-agent
   writes.
-- **The hooks, the Codex runner and the asset vitest configs have tests, run with node's own
-  runner**: `node --test .claude/hooks/*.test.cjs .claude/skills/*/*.test.cjs`. Two of them
-  spawn `bash`, so run them from the shell the hooks use. On Windows that is Git Bash: from
-  PowerShell, `bash` can resolve to WSL's.
+- **The hooks, the Codex and review scripts, the render script, the bootstrap and the asset
+  configs have tests, run with node's own runner**: `node .github/scripts/run-tests.mjs` runs
+  every tracked `*.test.cjs`/`*.test.mjs` under `.claude/` and `bin/`. Several spawn `bash`, so
+  run them from the shell the hooks use. On Windows that is Git Bash: from PowerShell, `bash`
+  can resolve to WSL's. CI (`.github/workflows/ci.yml`) runs them on Linux, macOS and Windows.
 
 To test a change to the command before it is on `main`, install from the branch:
 
@@ -172,6 +174,8 @@ committed content, shared with the team.
 Early and moving. The harness and the standards are in use. A fresh bootstrap on Windows (a
 downstream project, 2026-10-28) found six defects in the toolchain in
 `project-scaffold/assets/` (issue #14). The fixed assets, copied into a separate scratch
-Windows project, then passed `pnpm check` and coverage. Other platforms, and Stryker, haven't
-been checked against these assets. Open work is tracked in
+Windows project, then passed `pnpm check` and coverage. CI now builds a project from these
+assets on Linux, macOS and Windows whenever they change and weekly
+(`.github/workflows/scaffold.yml`): its first commit through lefthook, `pnpm check` and
+coverage. Stryker is still run by hand. Open work is tracked in
 [issues](https://github.com/Safricloud-PTY-Ltd/claude-functional-typescript/issues).
