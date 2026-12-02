@@ -23,15 +23,17 @@ fail() { echo "request-review: $1" >&2; exit "${2:-1}"; }
 # Model, effort and speed per role come from .claude/settings.json `env` (CLAUDE.md, Models).
 # Checked before any git or gh work, so a config mistake fails first and costs nothing.
 case "$R" in
-  codex)  model="${CODEX_REVIEW_MODEL:-gpt-6-astra}"; effort="${CODEX_REVIEW_EFFORT:-medium}"; tier="${CODEX_REVIEW_TIER:-}" ;;
+  codex)  model="${CODEX_REVIEW_MODEL:-gpt-6.2-astra}"; effort="${CODEX_REVIEW_EFFORT:-medium}"; tier="${CODEX_REVIEW_TIER:-}" ;;
   claude) model="${CLAUDE_REVIEW_MODEL:-opus}"; effort="${CLAUDE_REVIEW_EFFORT:-high}"; tier="" ;;
 esac
 if [[ "$R" == codex && -n "${CODEX_ALLOWED_MODELS:-}" ]]; then
   [[ ",${CODEX_ALLOWED_MODELS// /}," == *",$model,"* ]] \
     || fail "codex model $model isn't allowed here; CODEX_ALLOWED_MODELS (.claude/settings.json env) is $CODEX_ALLOWED_MODELS"
 fi
-# Codex accepts an unknown service_tier silently (measured 2026-10-28); an unknown effort it rejects itself.
-case "$tier" in ''|default|fast|ultrafast) ;; *) fail "CODEX_REVIEW_TIER is $tier; Codex accepts any value silently, so only default, fast and ultrafast are allowed here" ;; esac
+# An unknown service_tier is only a warning to Codex: it drops the tier from the request and still
+# exits 0 (codex-cli 0.171.0, measured 2026-12-02). An unknown effort it rejects itself. `fast` is
+# Codex's alias for `priority`.
+case "$tier" in ''|default|fast|priority|ultrafast) ;; *) fail "CODEX_REVIEW_TIER is $tier; Codex would only warn and drop it, so only default, fast, priority and ultrafast are allowed here" ;; esac
 # Guarded expansion: bash 3.2 (macOS) treats a plain "${tierflag[@]}" on an empty array as unbound under set -u.
 tierflag=(); [[ -n "$tier" ]] && tierflag=(-c "service_tier=$tier")
 
@@ -59,7 +61,7 @@ dirty=$(git -C "$dir" status --porcelain)
 $dirty"
 
 payload="node_modules/.cache/review/pr$N-$R-$round"
-prompt="You are the $R reviewer, running $model at $effort effort${tier:+, $tier speed}; your review header names it as \`$model ($effort)\`. Your payload file is $payload.json. Review pull request #$N as review $round of 9 by following \"Doing a review\" in .claude/skills/pr-review/SKILL.md exactly."
+prompt="You are the $R reviewer, running $model at $effort effort${tier:+, $tier speed}; your review header names it as \`$model ($effort)\`. Your payload file is $payload.json. Review pull request #$N as review $round of 9 by following \"Doing a review\" in .claude/skills/pr-review/SKILL.md exactly. Any sub-agent you start only reads and reports back to you: tell it so, because it doesn't see this prompt. You alone post, once."
 echo "request-review: $R round $round/9 on PR #$N at ${head:0:7}, from $dir ($model, $effort${tier:+, $tier})"
 
 # A failed earlier attempt at this round would otherwise be read back in by the reviewer.
@@ -67,8 +69,12 @@ rm -f "$dir/$payload.json" "$dir/$payload.md"
 case "$R" in
   codex)
     token=$(gh auth token) || fail "gh auth token failed; run gh auth login"
+    # features.multi_agent_v2: the reviewer may spawn Codex sub-agents (owner, 2026-12-02). On
+    # codex-cli 0.171.0 the 6.x models have the tools with it on or off (measured); said outright
+    # so a later CLI that gates on the feature keeps them.
     printf '%s\n' "$prompt" |
       GH_TOKEN="$token" codex exec -m "$model" -c "model_reasoning_effort=$effort" ${tierflag[@]+"${tierflag[@]}"} \
+        -c features.multi_agent_v2=true \
         -s workspace-write -c sandbox_workspace_write.network_access=true \
         -c shell_environment_policy.inherit=all -c shell_environment_policy.ignore_default_excludes=true -
     ;;
