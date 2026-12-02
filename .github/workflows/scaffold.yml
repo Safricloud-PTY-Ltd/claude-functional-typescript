@@ -40,8 +40,10 @@ on:
 permissions:
   contents: read
 
+# As in ci.yml: a PR's group is its number, head commit and draft state, so a skipped draft run or
+# a late event for an older head can't cancel a real run.
 concurrency:
-  group: scaffold-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: scaffold-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-draft-{2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.draft) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:

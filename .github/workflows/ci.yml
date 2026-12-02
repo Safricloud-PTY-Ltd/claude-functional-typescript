@@ -17,10 +17,14 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR cancels its older run. Every other run has a group of its own: in a shared
-# group GitHub drops a pending run when another queues, cancel-in-progress or not.
+# A run that joins a group cancels the group's pending run, and with cancel-in-progress its running
+# one too, and GitHub doesn't promise the order events arrive in. So a PR's group is its number,
+# head commit and draft state: only a duplicate event for the same head in the same state can
+# cancel a run. A draft's run (every job skipped) can't cancel the ready one, and a late event for
+# an older head can't cancel a newer head's. The cost: a superseded push's run isn't cancelled.
+# Every other run has a group of its own.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-draft-{2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.draft) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Git Bash on Windows: the shell the hooks run under there, and the one whose `bash` node spawns.
