@@ -10,7 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const {
   findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
-  resumePrompt, withDeadTurn, importLegacy, nextTurn, codexErrors,
+  resumePrompt, withDeadTurn, nextTurn, codexErrors,
 } = require('./codex-subagent.cjs');
 const SCRIPT = path.join(__dirname, 'codex-subagent.cjs');
 
@@ -198,8 +198,6 @@ test('an implementor may never create, delete, edit a test, or write outside a s
 test('an implementor may not write an allowed file that had no @stub marker at the start', () => {
   const rel = `${SRC}/lineTotal.ts`;
   assert.match(guardRefusal('implementor', rel, 'modified', stubbedRun([rel], [])), /no @stub marker/);
-  // A run started before the markers were recorded can't be judged on them.
-  assert.equal(guardRefusal('implementor', rel, 'modified', { existedBefore: () => true, stubbed: undefined }), undefined);
 });
 
 test('a test-writer may write any suite beside a contract that existed at the start', () => {
@@ -257,7 +255,7 @@ test('codexErrors finds nothing in a clean run', () => {
 
 const A = `${SRC}/lineTotal.ts`;
 const HELPER = `${SRC}/roundMinor.ts`;
-const IMPLEMENTOR = { role: 'implementor', workstream: 'billing', allowed: [A], stubbed: [A], turns: 0 };
+const IMPLEMENTOR = { role: 'implementor', workstream: 'billing', allowed: [A], stubbed: [A], audit: [], turns: 0 };
 const check = (before, after, meta) => fileCheck({ before, after, meta, holders: () => ['billing'], siblings: [] });
 
 test("a helper the architect stubs at handoff and grants is the implementor's to edit in the resumed turn", () => {
@@ -448,14 +446,6 @@ const LEGACY_REPORT = [
   'I-billing-2.1: NEEDS roundMinor',
 ].join('\n');
 
-test('importLegacy keeps the old cumulative check for the turns it covered', () => {
-  const meta = { briefId: 'I-billing-2.1', turns: 1 };
-  assert.deepEqual(importLegacy(meta, LEGACY_REPORT, true).audit, [{ turn: 1, lines: LEGACY_REPORT.split('\n').slice(4, 6), legacy: true }]);
-  assert.equal(importLegacy(meta, LEGACY_REPORT, false).audit[0].turn, 0);
-  assert.deepEqual(importLegacy({ turns: 0 }, LEGACY_REPORT, false).audit, []);
-  assert.deepEqual(importLegacy(meta, LEGACY_REPORT.replace(/- ok[^\n]*\n- CHECK[^\n]*/, '- none'), true).audit[0].lines, []);
-});
-
 // ---- crash points in the recovery paths ----
 
 const STABLE = '.claude/skills/codex-subagents/SKILL.md';
@@ -463,30 +453,22 @@ const STABLE_RE = STABLE.replace(/\./g, '\\.');
 const deadPid = () => spawnSync(process.execPath, ['-e', '']).pid;
 const readRun = (run, name) => fs.readFileSync(path.join(run, name), 'utf8');
 
-test("a run from main's wrapper whose last turn died: wait archives the old report before replacing it, and resume keeps it", (t) => {
-  const { snapshot } = require('./codex-subagent.cjs');
-  const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 1, threadId: 't1', pid: deadPid() };
-  const { run, file, env } = fakeRun(t, legacyMeta);
+// Every file in a run directory, name to content, to show a refusal changed nothing.
+const contents = (run) => Object.fromEntries(fs.readdirSync(run).sort().map((f) => [f, readRun(run, f)]));
+
+test("a run from the wrapper before this version is refused by wait and resume, and nothing in it changes", (t) => {
+  const oldMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 1, threadId: 't1', pid: deadPid() };
+  const { run, file, env } = fakeRun(t, oldMeta);
   fs.rmSync(path.join(run, 'exit-1'));
   fs.writeFileSync(path.join(run, 'exit-0'), '0');
-  fs.writeFileSync(path.join(run, 'before.json'), JSON.stringify({ ...snapshot(), [STABLE]: 'hash before the brief' }));
   fs.writeFileSync(path.join(run, 'report.md'), LEGACY_REPORT);
-
-  const w = cli(['wait', run, '30'], env);
-  assert.equal(w.status, 4, w.stderr);
-  assert.equal(readRun(run, 'report-legacy.md'), LEGACY_REPORT);
-  assert.match(w.stdout, /## Turns 0 to 0's file check \(kept from the earlier wrapper[^\n]*\n- ok[^\n]*\n- CHECK {3}created .*roundMinor\.ts/);
-  // No before-1.json: turn 1's check covers everything since the brief started, and says so.
-  assert.match(w.stdout, new RegExp(`## Files changed since the brief started[^\\n]*the turn died[^\\n]*\\n(- .*\\n)*- .*modified ${STABLE_RE}`));
-  assert.deepEqual(JSON.parse(readRun(run, 'meta.json')).audit.map((x) => [x.turn, Boolean(x.legacy), Boolean(x.died)]), [[0, true, false], [1, false, true]]);
-
-  const r = cli(['resume', run, file('answer.md', 'go on')], env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(readRun(run, 'report-legacy.md'), LEGACY_REPORT);
-  const report = readRun(run, 'report.md');
-  assert.match(report, /## Turns 0 to 0's file check \(kept from the earlier wrapper[^\n]*\n- ok[^\n]*\n- CHECK {3}created .*roundMinor\.ts/);
-  assert.match(report, new RegExp(`## Turn 1's file check \\(kept; the turn died[^\\n]*\\n(- .*\\n)*- .*modified ${STABLE_RE}`));
-  assert.deepEqual(JSON.parse(readRun(run, 'meta.json')).audit.map((x) => x.turn), [0, 1, 2]);
+  const before = contents(run);
+  for (const r of [cli(['wait', run, '30', '1'], env), cli(['wait', run, '30'], env), cli(['resume', run, file('answer.md', 'go on')], env)]) {
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, /this run was started by the wrapper before this version; its report\.md is intact; start a fresh brief/);
+  }
+  assert.deepEqual(contents(run), before);
+  assert.equal(fs.existsSync(env.FAKE_ARGV), false);
 });
 
 test('a wait that stopped after recording a death but before its reports finishes publishing them on the retry', (t) => {
@@ -513,17 +495,6 @@ test('a turn that saved its own check and then died before its exit file keeps t
   assert.equal(w.status, 4, w.stderr);
   assert.ok(w.stdout.includes(line), w.stdout);
   assert.deepEqual(JSON.parse(readRun(run, 'meta.json')).audit[1], { turn: 1, lines: [line], died: true });
-});
-
-test('an adoption that stopped after archiving reads the archive, never a report.md written since', (t) => {
-  const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 0, threadId: 't1' };
-  const { run, file, env } = fakeRun(t, legacyMeta);
-  fs.writeFileSync(path.join(run, 'report-legacy.md'), LEGACY_REPORT);
-  fs.writeFileSync(path.join(run, 'report.md'), 'something else');
-  const r = cli(['resume', run, file('answer.md', 'go on')], env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(readRun(run, 'report-legacy.md'), LEGACY_REPORT);
-  assert.deepEqual(JSON.parse(readRun(run, 'meta.json')).audit[0], { turn: 0, lines: LEGACY_REPORT.split('\n').slice(4, 6), legacy: true });
 });
 
 test("a resumed turn carries the new wrapper's pid from its first write, so wait can't take it for the dead one", () => {
@@ -570,20 +541,12 @@ test('every file the wrapper writes is published whole: writeFileSync only insid
   assert.equal(/\bcopyFileSync\(/.test(source), false);
 });
 
-test("a grant to a run from main's wrapper is checked for @stub, while its original allowed files keep the old leniency", () => {
-  const unmarked = `${SRC}/unmarked.ts`;
-  const meta = mergeGrant({ role: 'implementor', allowed: [A], turns: 1 }, [HELPER, unmarked], (f) => f === HELPER);
-  const run = { existedBefore: () => true, stubbed: meta.stubbed };
-  assert.equal(guardRefusal('implementor', A, 'modified', run), undefined);
-  assert.equal(guardRefusal('implementor', HELPER, 'modified', run), undefined);
-  assert.match(guardRefusal('implementor', unmarked, 'modified', run), /no @stub marker/);
-});
-
 test("a turn that died after saving its events is published with them: Codex's errors and a dropped speed survive", (t) => {
   const warning = 'Configured service tier `turbo` is not advertised as supported for model `gpt-6.2-astra` and will be omitted from requests.';
   const audit = [{ turn: 0, lines: [] }];
   const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: 'priority', threadId: 't1', turns: 1, pid: deadPid(), audit });
   fs.rmSync(path.join(run, 'exit-1'));
+  fs.writeFileSync(path.join(run, 'before-1.json'), '{}');
   fs.writeFileSync(path.join(run, 'events-1.jsonl'), `${JSON.stringify({ type: 'item.completed', item: { type: 'error', message: warning } })}\n`);
   const w = cli(['wait', run, '30', '1'], env);
   assert.equal(w.status, 4, w.stderr);
@@ -634,27 +597,39 @@ test('a recovery that waited for the run lock re-reads the turn, and never write
   assert.deepEqual(JSON.parse(readRun(run, 'meta.json')), turn2);
 });
 
-test("a lock whose holder's process is gone is taken over", (t) => {
-  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
+test("a lock left by a process that died is refused with its path, never taken over, and nothing changes", (t) => {
+  const deadTurn = { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', turns: 1, pid: deadPid(), audit: [{ turn: 0, lines: [] }] };
+  const { run, file, env } = fakeRun(t, deadTurn);
+  fs.rmSync(path.join(run, 'exit-1'));
   fs.writeFileSync(path.join(run, 'lock'), String(deadPid()));
-  const r = cli(['resume', run, file('answer.md', 'go on')], env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(fs.existsSync(path.join(run, 'lock')), false);
+  const before = contents(run);
+  for (const r of [cli(['resume', run, file('answer.md', 'go on')], env), cli(['wait', run, '30', '1'], env)]) {
+    assert.equal(r.status, 2, r.stdout);
+    assert.match(r.stderr, /lock is left from a run that died; delete it if no wait or resume is running on this brief/);
+  }
+  assert.deepEqual(contents(run), before);
 });
 
-test("wait for a turn the earlier wrapper ran prints the archived report; a turn with no report at all exits 6", (t) => {
-  const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 0, threadId: 't1' };
-  const { run, file, env } = fakeRun(t, legacyMeta);
-  fs.writeFileSync(path.join(run, 'report.md'), LEGACY_REPORT);
+test('a second start on the same run directory is refused before it touches anything of the first', (t) => {
+  const { dir, file, env } = fakeRun(t);
+  const out = path.join(dir, 'claimed');
+  const brief = file('brief.md', 'Brief I-billing-2.1');
+  const allowed = file('allowed.txt', A);
+  assert.equal(cli(['start', 'implementor', 'billing', brief, allowed, out], env).status, 0);
+  const before = contents(out);
+  const again = cli(['start', 'implementor', 'billing', brief, allowed, out], env);
+  assert.equal(again.status, 2, again.stdout);
+  assert.match(again.stderr, /already exists: this brief was already started/);
+  assert.deepEqual(contents(out), before);
+});
+
+test('wait prints only the turn\'s own report: a finished turn with none exits 6, never another turn\'s', (t) => {
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
   assert.equal(cli(['resume', run, file('answer.md', 'go on')], env).status, 0);
-  const old = cli(['wait', run, '30', '0'], env);
-  assert.equal(old.status, 0, old.stderr);
-  assert.ok(old.stdout.includes(LEGACY_REPORT), old.stdout);
-  assert.equal(old.stdout.includes('turn 1, codex exit'), false);
-  fs.rmSync(path.join(run, 'report-1.md'));
-  const missing = cli(['wait', run, '30', '1'], env);
+  const missing = cli(['wait', run, '30', '0'], env);
   assert.equal(missing.status, 6, missing.stdout);
-  assert.match(missing.stdout, /no report exists for turn 1/);
+  assert.match(missing.stdout, /no report exists for turn 0/);
+  assert.equal(cli(['wait', run, '30', '1'], env).status, 0);
 });
 
 test("a dead turn 0 whose events hold the thread id can be resumed, directly or after a wait, and the id is kept", (t) => {
@@ -695,16 +670,13 @@ test('the wait command start and resume print runs as printed in bash, from the 
   assert.ok(run);
 });
 
-test("resuming a run from main's on-disk format archives its report and keeps its file check in later reports", (t) => {
-  const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 0, threadId: 't1' };
-  const { run, file, env } = fakeRun(t, legacyMeta);
-  fs.writeFileSync(path.join(run, 'report.md'), LEGACY_REPORT);
-  const r = cli(['resume', run, file('answer.md', 'Use roundMinor.')], env);
-  assert.equal(r.status, 0, r.stderr);
-  assert.equal(fs.readFileSync(path.join(run, 'report-legacy.md'), 'utf8'), LEGACY_REPORT);
-  const meta = JSON.parse(fs.readFileSync(path.join(run, 'meta.json'), 'utf8'));
-  assert.deepEqual(meta.audit.map((x) => [x.turn, Boolean(x.legacy)]), [[0, true], [1, false]]);
-  const report = fs.readFileSync(path.join(run, 'report.md'), 'utf8');
-  assert.match(report, /## Turns 0 to 0's file check \(kept from the earlier wrapper[^\n]*\n- ok {6}modified .*lineTotal\.ts\n- CHECK {3}created .*roundMinor\.ts/);
-  assert.match(report, /## Files changed in turn 1, since the resume handoff/);
+test('the printed path keeps a POSIX backslash that is part of a directory name', { skip: path.sep === '\\' && 'a backslash is the separator here' }, (t) => {
+  const { dir, file, env } = fakeRun(t);
+  const odd = path.join(dir, 'odd\\name');
+  const started = cli(['start', 'implementor', 'billing', file('brief.md', 'Brief I-billing-2.1'), file('allowed.txt', A), odd], env);
+  assert.equal(started.status, 0, started.stderr);
+  const command = started.stdout.match(/wait with: (.*)$/m)[1];
+  assert.ok(command.includes('odd\\name'), command);
+  const r = spawnSync('bash', ['-c', command], { encoding: 'utf8', cwd: path.join(__dirname, '..', '..', '..'), env: cliEnv(env) });
+  assert.equal(r.status, 0, `${command}\n${r.stderr}`);
 });

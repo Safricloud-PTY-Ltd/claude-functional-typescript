@@ -59,23 +59,26 @@ still holds; only the way a brief is dispatched changes.
     Read that Bash task's output.
   - 6: the turn ended, but no report exists for it.
 
-  `wait` and `resume` change a run's `meta.json` only under a lock file in the run directory
-  (`lock`, holding its holder's pid), so two of them never write over each other's turn. A lock
-  whose holder has died is taken over. The state machine they follow is written out at the top
-  of `codex-subagent.cjs`'s recovery code.
-  A run started by the older wrapper (no per-turn checks in `meta.json`) keeps its report too:
-  the first `wait` that finds it dead, or the first resume, copies `report.md` to
-  `report-legacy.md` before anything replaces it, and each later report shows its file check,
-  which covers every turn so far. Every step of this recording is safe to repeat: a `wait` or
-  resume stopped partway is completed by the next one.
+  **One driver per run directory.** One `start` claims it (a second `start` on it is refused:
+  "already started"). After that, `wait` and `resume` run one after the other, never two at
+  once on the same run: resume only after `wait` has returned, and never two `wait`s on one run.
+  `wait` and `resume` change `meta.json` only under a lock file in the run directory (`lock`,
+  holding its holder's pid), which backs up that rule and is never taken over. If a process died
+  holding it, the next `wait` or `resume` refuses with the lock's path ("left from a run that
+  died"). Delete it by hand once no `wait` or `resume` is running on that brief. The state
+  machine is written out at the top of `codex-subagent.cjs`'s recovery code.
+
+  A run directory from the wrapper before this version (no `audit` or `stubbed` in its
+  `meta.json`) is refused by `wait` and `resume`, and nothing in it is touched. Its `report.md`
+  is intact; read it, then start a fresh brief.
 
 ## Dispatching a brief
 
 1. Write the brief to `<scratchpad>/<workstream>/codex/<brief id>/in/brief.md`, in the usual format
    (`Brief T-<ws>-<phase>.<item> — …`, contract, files to write, files to read, invariants, exact
    validation commands). Name every file it may create or edit in `in/allowed.txt`, one
-   repo-relative path per line. The run directory is `<scratchpad>/<workstream>/codex/<brief id>/run`
-   (it must not exist yet).
+   repo-relative path per line. The run directory is `<scratchpad>/<workstream>/codex/<brief id>/run`.
+   Don't create it: `start` claims it by creating it, and refuses one that already exists.
 2. Start **one brief per Bash call**, and never chain several `start`s (or a `start` with
    anything else) in one command: the owner is asked to approve a compound Codex command even in
    bypass-permissions mode. **Run a phase's briefs concurrently**: start every T brief of the

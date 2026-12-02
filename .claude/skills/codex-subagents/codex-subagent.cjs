@@ -20,6 +20,11 @@
 //
 // start and resume block until codex exits; run them with the Bash tool's run_in_background.
 //
+// The invariant: one driver per run directory. One start claims it; after that, wait and resume
+// run one after the other, never two at once on the same run. The run lock enforces it and is
+// never taken over: a lock left by a process that died is cleared by hand. A run directory from
+// the wrapper before this version (no `audit` or `stubbed` in meta.json) is refused, untouched.
+//
 // <allowed.txt>, [added.txt]: one repo-relative path per line, the files the brief may create or edit.
 // <outdir>: a fresh directory under the scratchpad, one per brief (e.g. .../scratchpad/runtime/codex/I-runtime-3.2/run).
 'use strict';
@@ -140,11 +145,14 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
 //
 // Files, their writer, and the order. Every write goes through writeAtomic (a reader sees the
 // old text or the new, never part), and every change to meta.json is made under the run lock
-// with meta.json re-read inside it, so two processes never write over each other's turn.
+// with meta.json re-read inside it. The lock backs up the invariant in the header; it is not a
+// licence for two drivers.
 //
-//   start   before.json, prompt.md, then meta.json {turns: 0, pid}            -> turn 0 published
-//   resume  under the lock: adopt a legacy run, record a dead turn, recover a lost thread id;
-//           then before-<n>.json, message-<n>.md, then meta.json {turns: n, pid: its own}
+//   start   claims the directory (a non-recursive mkdir: a second start fails there), then
+//           before.json, prompt.md, then meta.json {turns: 0, pid, audit: [], stubbed}
+//                                                                               -> turn 0 published
+//   resume  under the lock: record a dead turn, recover a lost thread id; then
+//           before-<n>.json, message-<n>.md, then meta.json {turns: n, pid: its own}
 //                                                                               -> turn n published
 //   run     (in start's or resume's process, after publishing) codex writes last-<n>.md; then
 //           events-<n>.jsonl and stderr-<n>.log; then under the lock: meta.json (thread id, the
@@ -162,14 +170,12 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
 //
 // A crash after any one write leaves a state the same step completes when run again: a resume
 // stopped before its meta.json leaves the previous turn current; a death is recorded once and its
-// reports rewritten on every later sighting; a legacy report is archived once and read from the
-// archive; a lock whose holder is gone is taken over.
+// reports rewritten on every later sighting. A crash inside the lock leaves the lock behind, and
+// the next wait or resume refuses with its path until it is deleted by hand.
 
 // Runs codex synchronously, then publishes the turn (see the state machine above).
 function run(outdir, mode, codexJs) {
-  const saved = JSON.parse(read(path.join(outdir, 'meta.json')));
-  // Runs started before the per-role settings existed carry no model or tier; fill from the role.
-  const meta = { ...roleConfig(saved.role), ...saved };
+  const meta = JSON.parse(read(path.join(outdir, 'meta.json')));
   const n = mode === 'resume' ? meta.turns : 0;
   const prompt = mode === 'resume' ? read(path.join(outdir, `message-${n}.md`)) : read(path.join(outdir, 'prompt.md'));
   const last = path.join(outdir, `last-${n}.md`);
@@ -180,7 +186,7 @@ function run(outdir, mode, codexJs) {
   writeAtomic(path.join(outdir, `events-${n}.jsonl`), stdout);
   writeAtomic(path.join(outdir, `stderr-${n}.log`), (r.stderr || '') + (r.error ? `\n${r.error}` : ''));
   withLock(outdir, () => {
-    const current = { ...roleConfig(saved.role), ...JSON.parse(read(path.join(outdir, 'meta.json'))) };
+    const current = JSON.parse(read(path.join(outdir, 'meta.json')));
     const done = {
       ...current,
       threadId: current.threadId || threadIdFrom(stdout),
@@ -206,24 +212,19 @@ function threadIdFrom(events) {
 
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-// The run lock: a file named `lock` holding its holder's pid, created exclusively. Every change to
-// meta.json happens inside one, after re-reading meta.json. A lock whose pid is gone (or that has
-// held no pid for 5 s: a holder stopped between creating and filling it) is stale and taken over:
-// it is renamed aside first, and put back if what was renamed turns out to be a live holder's.
+// The run lock: a file named `lock` holding its holder's pid, created exclusively and deleted only
+// by its holder (on return, or on exit). It is never taken over, so nothing but its holder can
+// delete a live lock. A lock whose pid is gone (or that has held no pid for 5 s: a holder stopped
+// between creating and filling it) is refused with its path, to be deleted by hand once no wait or
+// resume is running on the brief. A live holder is waited for, up to a minute.
 let heldLock;
 process.on('exit', () => { if (heldLock) { try { fs.unlinkSync(heldLock); } catch { /* already gone */ } } });
-function lockIsStale(file) {
+function lockIsDead(file) {
   let text;
   let stat;
   try { text = read(file); stat = fs.statSync(file); } catch { return false; }
   const pid = Number(text);
   return Number.isSafeInteger(pid) && pid > 0 ? !alive(pid) : Date.now() - stat.mtimeMs > 5000;
-}
-function takeStaleLock(file) {
-  const aside = `${file}.${process.pid}.stale`;
-  try { fs.renameSync(file, aside); } catch { return; }
-  if (!lockIsStale(aside)) { try { fs.linkSync(aside, file); } catch { /* the slot was taken; its taker holds it */ } }
-  try { fs.unlinkSync(aside); } catch { /* gone */ }
 }
 function withLock(outdir, fn) {
   const file = path.join(outdir, 'lock');
@@ -236,8 +237,8 @@ function withLock(outdir, fn) {
       break;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      if (lockIsStale(file)) { takeStaleLock(file); continue; }
-      if (Date.now() > deadline) die(`${outdir} has been locked for a minute by another wait or resume (lock file: ${file})`);
+      if (lockIsDead(file)) die(`${forward(file)} is left from a run that died; delete it if no wait or resume is running on this brief`);
+      if (Date.now() > deadline) die(`${outdir} has been locked for a minute by another wait or resume (lock file: ${file}); only one driver may run on a brief at a time`);
       sleep(50);
     }
   }
@@ -284,12 +285,8 @@ const withDeadTurn = (meta, lines) => ({
   ...meta, audit: [...(meta.audit || []).filter((t) => t.turn !== meta.turns), { turn: meta.turns, lines, died: true }],
 });
 
-// The snapshot a turn is judged against: the start's for turn 0, the resume handoff's after that
-// (a run resumed before handoff snapshots existed falls back to the start's).
-function baseline(outdir, n) {
-  const own = path.join(outdir, `before-${n}.json`);
-  return JSON.parse(read(n > 0 && fs.existsSync(own) ? own : path.join(outdir, 'before.json')));
-}
+// The snapshot a turn is judged against: the start's for turn 0, the resume handoff's after that.
+const baseline = (outdir, n) => JSON.parse(read(path.join(outdir, n === 0 ? 'before.json' : `before-${n}.json`)));
 
 // The other briefs' meta.json files next to this one, so the report can attribute a file to the
 // concurrent brief that was allowed it. The skill's layout is <scratch>/<ws>/codex/<brief id>/run,
@@ -313,8 +310,8 @@ const TEST_FILE = /\.test(-d)?\.tsx?$/;
 const ARCHITECTS_FILES = new Set(['index.ts', 'index.tsx', 'types.ts']);
 
 // Why this change breaks the role's write rules, or undefined.
-// `existedBefore(rel)` answers from the snapshot taken at start; `stubbed` lists the allowed files
-// that carried an @stub marker then (undefined for a run started before it was recorded).
+// `existedBefore(rel)` answers from the turn's baseline snapshot; `stubbed` lists the allowed
+// files that carried an @stub marker when they were granted.
 function guardRefusal(role, rel, kind, { existedBefore, stubbed }) {
   if (kind === 'deleted') return `a ${role} never deletes files`;
   if (!SRC_ROOT.test(rel)) return `a ${role} writes only under packages/<pkg>/src/ (or src/ in a repo bootstrapped before the workspace layout)`;
@@ -328,7 +325,7 @@ function guardRefusal(role, rel, kind, { existedBefore, stubbed }) {
   if (kind === 'created') return 'an implementor never creates files';
   if (ARCHITECTS_FILES.has(path.posix.basename(rel))) return "a barrel (index.ts, index.tsx) or a types.ts is the architect's, whatever it carries";
   if (!/\.tsx?$/.test(rel)) return 'an implementor edits only .ts and .tsx files';
-  if (stubbed && !stubbed.includes(rel)) return 'it carried no @stub marker when the brief started';
+  if (!stubbed.includes(rel)) return 'it carried no @stub marker when the brief started';
   return undefined;
 }
 
@@ -381,14 +378,12 @@ function fileCheck({ before, after, meta, holders, siblings }) {
 // A resume's grant: files the architect adds at handoff, typically a helper stub it wrote for a
 // NEEDS. They join the allowed list, and those that carry @stub now join the stubbed ones (an
 // allowed file stubbed at an earlier turn stays: the implementor holds it). Recorded per turn.
-// A run the earlier wrapper started has no stubbed list: its original allowed files keep the
-// leniency they always had, but every grant is checked.
 function mergeGrant(meta, grant, hasStub) {
   if (grant.length === 0) return meta;
   return {
     ...meta,
     allowed: [...new Set([...meta.allowed, ...grant])],
-    stubbed: [...new Set([...(meta.stubbed ?? meta.allowed), ...grant.filter(hasStub)])],
+    stubbed: [...new Set([...meta.stubbed, ...grant.filter(hasStub)])],
     grants: [...(meta.grants || []), { turn: meta.turns, files: grant }],
   };
 }
@@ -399,21 +394,18 @@ const resumePrompt = (message, grant) => (grant.length === 0 ? message : [
 ].join('\n'));
 
 // The heading for a kept file check from an earlier turn.
-const keptHeading = (t) => (t.legacy
-  ? `## Turns 0 to ${t.turn}'s file check (kept from the earlier wrapper, cumulative since the brief started; its whole report is report-legacy.md)`
-  : t.died ? `## Turn ${t.turn}'s file check (kept; the turn died, so it was taken when that was found and may include later changes)`
-    : `## Turn ${t.turn}'s file check (kept)`);
+const keptHeading = (t) => (t.died
+  ? `## Turn ${t.turn}'s file check (kept; the turn died, so it was taken when that was found and may include later changes)`
+  : `## Turn ${t.turn}'s file check (kept)`);
 
 // The heading for turn n's own check, which says what its baseline was (see baseline()).
-const ownHeading = (outdir, n) => (n === 0 ? '## Files changed since the brief started'
-  : fs.existsSync(path.join(outdir, `before-${n}.json`)) ? `## Files changed in turn ${n}, since the resume handoff`
-    : `## Files changed since the brief started (turn ${n} has no handoff snapshot, so this covers every turn)`);
+const ownHeading = (n) => (n === 0 ? '## Files changed since the brief started' : `## Files changed in turn ${n}, since the resume handoff`);
 
 function report(outdir, meta, n, status, stdout) {
   const audit = meta.audit || [];
-  const own = audit.find((t) => t.turn === n && !t.legacy);
+  const own = audit.find((t) => t.turn === n);
   const lines = own?.lines || [];
-  const earlier = audit.filter((t) => t.turn < n || (t.legacy && t.turn === n && !own)).toSorted((p, q) => p.turn - q.turn);
+  const earlier = audit.filter((t) => t.turn < n).toSorted((p, q) => p.turn - q.turn);
   const errors = codexErrors(stdout);
   const tierDropped = errors.some((e) => /service tier .* will be omitted/i.test(e));
   const speed = meta.tier ? `, ${meta.tier}${tierDropped ? ' (dropped by Codex; see errors)' : ''}` : '';
@@ -423,7 +415,7 @@ function report(outdir, meta, n, status, stdout) {
     `Thread: ${meta.threadId || 'unknown'}`,
     ...(errors.length ? ['', '## Codex errors', ...errors.map((e) => `- ${e}`)] : []),
     '',
-    ownHeading(outdir, n) + (own?.died ? ' (the turn died: checked when that was found, so it may include later changes)' : ''),
+    ownHeading(n) + (own?.died ? ' (the turn died: checked when that was found, so it may include later changes)' : ''),
     lines.length ? lines.join('\n') : '- none',
     ...earlier.flatMap((t) => ['', keptHeading(t), t.lines.length ? t.lines.join('\n') : '- none']),
     '',
@@ -457,9 +449,18 @@ function runState(outdir) {
   return { meta, done, died: gone && !done };
 }
 
-// Recovery: wait and resume both meet a turn that died, and a run the earlier wrapper started.
-// Each step below writes its result before the next step can overwrite anything, so a process
-// stopped after any one write leaves a state the same step, run again, completes.
+// Recovery: wait and resume both meet a turn that died. Each step below writes its result before
+// the next step can overwrite anything, so a process stopped after any one write leaves a state
+// the same step, run again, completes.
+
+// A run directory written by the wrapper before this version has no `audit` or `stubbed` in its
+// meta.json (start writes both into the first one). It is refused, and nothing in it is touched.
+function refuseOldRun(meta) {
+  if (!Array.isArray(meta.audit) || !Array.isArray(meta.stubbed)) {
+    die(`${meta.briefId || 'this run'}: this run was started by the wrapper before this version; its report.md is intact; start a fresh brief`);
+  }
+  return meta;
+}
 
 // A turn whose process died (its Bash task killed) wrote no exit file. The first time the death
 // is seen, by wait or by resume, its file check is saved in meta.json marked died: the one run()
@@ -473,39 +474,11 @@ function recordDeath(outdir, meta) {
   const n = meta.turns;
   const eventsFile = path.join(outdir, `events-${n}.jsonl`);
   const events = fs.existsSync(eventsFile) ? read(eventsFile) : '';
-  const prior = (meta.audit || []).find((t) => t.turn === n && !t.legacy);
+  const prior = meta.audit.find((t) => t.turn === n);
   const withCheck = prior?.died ? meta : withDeadTurn(meta, prior ? prior.lines : checkTurn(outdir, meta, n));
   const next = { ...withCheck, threadId: withCheck.threadId || threadIdFrom(events) };
   if (JSON.stringify(next) !== JSON.stringify(meta)) saveMeta(outdir, next);
   publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, events);
-  return next;
-}
-
-// A run the earlier wrapper started has no meta.audit, and its report.md holds a file check
-// cumulative since the brief started. Its file check is kept as the audit of the turns it
-// covered (all of them when the last turn finished, all but the last when that one died; none
-// when no turn finished).
-function importLegacy(meta, text, lastDone) {
-  const section = text.split(/\r?\n## /).find((s) => s.startsWith('Files changed since the brief started'));
-  const lines = section ? section.split(/\r?\n/).slice(1).filter((l) => l.startsWith('- ') && l !== '- none') : [];
-  const turn = lastDone ? meta.turns : meta.turns - 1;
-  return { ...meta, audit: turn < 0 ? [] : [{ turn, lines, legacy: true }] };
-}
-
-// Adopts such a run before wait or resume replaces anything: report.md is copied to
-// report-legacy.md once, atomically (so an archive that exists is whole), the import always
-// reads that copy (report.md may have been rewritten since a stopped attempt), and meta.json is
-// saved last. A run with no report.md and no copy (no turn of it finished) has nothing to adopt.
-function adoptLegacy(outdir, meta, lastDone) {
-  if (Array.isArray(meta.audit)) return meta;
-  const current = path.join(outdir, 'report.md');
-  const archive = path.join(outdir, 'report-legacy.md');
-  if (!fs.existsSync(archive)) {
-    if (!fs.existsSync(current)) return meta;
-    writeAtomic(archive, read(current));
-  }
-  const next = importLegacy(meta, read(archive), lastDone);
-  saveMeta(outdir, next);
   return next;
 }
 
@@ -521,26 +494,17 @@ function turnState(outdir, want) {
   const metaFile = path.join(outdir, 'meta.json');
   if (!fs.existsSync(metaFile)) return { status: 'pending', n: want ?? 0 };
   const { meta, done, died } = runState(outdir);
+  refuseOldRun(meta);
   const n = want ?? meta.turns;
   if (meta.turns < n) return { meta, n, status: 'pending' };
-  if (meta.turns > n) return { meta, n, over: true, status: (meta.audit || []).some((t) => t.turn === n && t.died) ? 'died' : 'done' };
+  if (meta.turns > n) return { meta, n, over: true, status: meta.audit.some((t) => t.turn === n && t.died) ? 'died' : 'done' };
   return { meta, n, status: done ? 'done' : died ? 'died' : 'running' };
 }
 
-// Turn n's report: its own report-<n>.md; for a turn the earlier wrapper ran, its archived report
-// (cumulative through the last turn it covers); for the current turn of a run never adopted, the
-// report.md that wrapper wrote. Undefined when none of these exists.
-function reportFor(outdir, meta, n) {
+// Turn n's own report-<n>.md, or undefined when it doesn't exist. Never another turn's.
+function reportFor(outdir, n) {
   const own = path.join(outdir, `report-${n}.md`);
-  if (fs.existsSync(own)) return read(own);
-  const legacy = (meta?.audit || []).find((t) => t.legacy && t.turn >= n);
-  const archive = path.join(outdir, 'report-legacy.md');
-  if (legacy && fs.existsSync(archive)) {
-    return `(turn ${n} ran under the earlier wrapper; its report, cumulative through turn ${legacy.turn}, follows)\n\n${read(archive)}`;
-  }
-  const current = path.join(outdir, 'report.md');
-  if (meta && !Array.isArray(meta.audit) && n === meta.turns && fs.existsSync(current)) return read(current);
-  return undefined;
+  return fs.existsSync(own) ? read(own) : undefined;
 }
 
 // How long a turn may stay unpublished before wait gives up on it: longer than a resume's
@@ -564,7 +528,7 @@ function wait(outdir, seconds, want) {
   if (state.status === 'died' && !state.over) {
     state = withLock(outdir, () => {
       const now = turnState(outdir, want);
-      if (now.status === 'died' && !now.over) recordDeath(outdir, adoptLegacy(outdir, now.meta, false));
+      if (now.status === 'died' && !now.over) recordDeath(outdir, now.meta);
       return turnState(outdir, want);
     });
   }
@@ -579,7 +543,7 @@ function wait(outdir, seconds, want) {
     process.exit(late ? 5 : 3);
   }
   if (state.status === 'running') { process.stdout.write(`${id}: still running (turn ${n})\n`); process.exit(3); }
-  const text = reportFor(outdir, meta, n);
+  const text = reportFor(outdir, n);
   if (text === undefined) { process.stdout.write(`${id}: turn ${n} ended, but no report exists for turn ${n}\n`); process.exit(6); }
   if (state.status === 'died') {
     process.stdout.write(`${id}: died (turn ${n}; its process was gone with no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n${text}\n`);
@@ -589,9 +553,10 @@ function wait(outdir, seconds, want) {
 }
 
 // The wait command for turn n, as the architect pastes it into Bash (Git Bash on Windows): run
-// from the repository root, forward slashes, every path single-quoted.
+// from the repository root, forward slashes, every path single-quoted. Only the platform's own
+// separator is turned into `/`: on POSIX a backslash can be part of a directory's name.
 const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-const forward = (p) => p.replace(/\\/g, '/');
+const forward = (p) => p.split(path.sep).join('/');
 const waitCommand = (outdir, n) => `node ${shellQuote(forward(path.relative(ROOT, __filename)))} wait ${shellQuote(forward(path.resolve(outdir)))} 540 ${n}`;
 
 // One repo-relative path per line, slashes forward.
@@ -601,7 +566,7 @@ const hasStub = (rel) => { try { return read(path.join(ROOT, rel)).includes('@st
 
 module.exports = {
   findSiblings, TIERS, roleConfig, configError, buildPrompt, codexArgv, guardRefusal, fileLine, fileCheck, mergeGrant,
-  resumePrompt, withDeadTurn, importLegacy, nextTurn, codexErrors, snapshot,
+  resumePrompt, withDeadTurn, nextTurn, codexErrors, snapshot,
 };
 
 const [cmd, ...a] = require.main === module ? process.argv.slice(2) : ['--required'];
@@ -617,23 +582,30 @@ if (cmd === '--required') {
   const { model, tier } = cfg;
   const effort = effortArg || cfg.effort;
   checkConfig({ model, tier });
-  if (fs.existsSync(path.join(outdir, 'meta.json'))) die(`${outdir} already holds a brief; use a fresh directory or resume`);
-  fs.mkdirSync(outdir, { recursive: true });
   const brief = read(briefFile);
   const allowed = parseList(read(allowedFile));
+  // The run directory is claimed with a non-recursive mkdir, so a second start on it fails here,
+  // before any file of the first is touched (one start per run directory).
+  fs.mkdirSync(path.dirname(path.resolve(outdir)), { recursive: true });
+  try { fs.mkdirSync(outdir); } catch (e) {
+    if (e.code === 'EEXIST') die(`${outdir} already exists: this brief was already started (one start per run directory). Use a fresh directory, or resume this one`);
+    throw e;
+  }
   const briefId = (brief.match(/Brief\s+([TI]-[\w.-]+)/) || [])[1] || path.basename(outdir);
   const stubbed = allowed.filter(hasStub);
-  // The baseline and the prompt first, then meta.json with this wrapper's pid: until meta.json
-  // exists, wait reports turn 0 as not started, and from then on it has a pid to watch.
+  // The baseline and the prompt first, then meta.json with this wrapper's pid, an empty audit and
+  // the stubbed list: until meta.json exists, wait reports turn 0 as not started, and from then on
+  // it has a pid to watch and can never be taken for the earlier wrapper's run.
   writeAtomic(path.join(outdir, 'before.json'), JSON.stringify(snapshot()));
   writeAtomic(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed, readDocs(role)));
-  saveMeta(outdir, { briefId, role, workstream, model, effort, tier, allowed, stubbed, turns: 0, pid: process.pid });
+  saveMeta(outdir, { briefId, role, workstream, model, effort, tier, allowed, stubbed, audit: [], turns: 0, pid: process.pid });
   process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: ${waitCommand(outdir, 0)}\n`);
   launch(outdir, 'start', codexJs);
 } else if (cmd === 'resume') {
   const [outdir, messageFile, addedFile] = a;
   if (!outdir || !messageFile) die('usage: resume <outdir> <message.md> [added.txt]');
   if (!fs.existsSync(path.join(outdir, 'meta.json'))) die(`${outdir} holds no brief (no meta.json); start one`);
+  refuseOldRun(JSON.parse(read(path.join(outdir, 'meta.json'))));
   const message = read(messageFile);
   const added = addedFile ? parseList(read(addedFile)) : [];
   const codexJs = codexOrDie();
@@ -643,9 +615,8 @@ if (cmd === '--required') {
   const meta = withLock(outdir, () => {
     const { meta: saved, done, died } = runState(outdir);
     if (!done && !died) die(`${saved.briefId} is still running`);
-    checkConfig({ ...roleConfig(saved.role), ...saved });
-    const adopted = adoptLegacy(outdir, saved, done);
-    const checked = died ? recordDeath(outdir, adopted) : adopted;
+    checkConfig(saved);
+    const checked = died ? recordDeath(outdir, saved) : saved;
     if (!checked.threadId) die(`${saved.briefId} has no Codex thread id to resume (its first turn ended before Codex started a thread); start a fresh brief`);
     const next = nextTurn(checked, added, hasStub, process.pid);
     // This turn's baseline: what the architect changed at handoff (a helper stub for a NEEDS, its
