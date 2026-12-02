@@ -54,6 +54,7 @@ export default defineConfig(
     '.claude/**',
     'contributions/**',
     '.dependency-cruiser.cjs',
+    '.dependency-cruiser.runtime.cjs',
   ]),
 
   js.configs.recommended,

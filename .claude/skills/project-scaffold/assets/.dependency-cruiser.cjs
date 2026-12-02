@@ -14,13 +14,13 @@
 const MAX_DEPTH = 5;
 const SRC = 'packages/[^/]+/src';
 const dirs = (n) => `${SRC}${'/[^/]+'.repeat(n)}`;
-// A core/ directory at any depth below a package's src/, never a package named core. Written as
-// an alternation because depcruise refuses `(.*/)?` as an unsafe regular expression. $1 is the
-// package's src/.
-const CORE = `^(${SRC})/(core|.*/core)/`;
-// Test code: test files of every suite, and test-support/ modules (shared test builders).
+// A directory named `name` at any depth below a package's src/, never the package's own name
+// (packages/core/ is not a core layer). It captures the package's src/ as $1, which rules that
+// don't use it ignore. An alternation, because depcruise refuses `(.*/)?` as an unsafe regular
+// expression (claude-functional-typescript#45).
+const layer = (name) => `^(${SRC})/(?:${name}/|.*/${name}/)`;
+// Test files of every suite. A test-support/ module (shared test builders) is test code too.
 const TEST_FILE = '\\.test(-d)?\\.tsx?$';
-const TEST_SUPPORT = '/test-support/';
 
 const perDepth = (n) => [
   {
@@ -100,8 +100,8 @@ module.exports = {
       name: 'core-is-pure',
       comment: 'core/ may not import shell/ or app/',
       severity: 'error',
-      from: { path: CORE },
-      to: { path: ['/shell/', '^packages/[^/]+/src/app/'] },
+      from: { path: layer('core') },
+      to: { path: [layer('shell'), '^packages/[^/]+/src/app/'] },
     },
     // Production core and core's tests are separate rules (claude-functional-typescript#45): one
     // rule let production core import vitest and fast-check, and any package at all type-only.
@@ -112,7 +112,7 @@ module.exports = {
       severity: 'error',
       // Every edge is checked by where it lands, local ones included, so a relative import out of
       // the package's src/ (a config file, say) fails too.
-      from: { path: CORE, pathNot: [TEST_FILE, TEST_SUPPORT] },
+      from: { path: layer('core'), pathNot: [TEST_FILE, layer('test-support')] },
       to: {
         pathNot: ['^$1/', '^packages/shared/src/index\\.ts$', 'node_modules/neverthrow/'],
       },
@@ -121,7 +121,11 @@ module.exports = {
       name: 'core-tests-have-no-other-dependencies',
       comment: "core's tests and test-support/ add only vitest and fast-check to what core may use",
       severity: 'error',
-      from: { path: CORE, pathNot: `^(?!.*(${TEST_FILE}|${TEST_SUPPORT}))` },
+      // Only core's tests and helpers: a path that is neither a test file nor under test-support/.
+      from: {
+        path: layer('core'),
+        pathNot: `^(?!.*${TEST_FILE})(?!${layer('test-support').slice(1)})`,
+      },
       to: {
         pathNot: [
           '^$1/',
@@ -137,8 +141,8 @@ module.exports = {
       comment:
         "A domain's ui/ (React components and hooks) sits on top: core/ and shell/ never import it",
       severity: 'error',
-      from: { path: `^${SRC}/((core|shell)|.*/(core|shell))/` },
-      to: { path: `^${SRC}/(ui|.*/ui)/` },
+      from: { path: layer('(?:core|shell)') },
+      to: { path: layer('ui') },
     },
     {
       name: 'shared-is-leaf',
@@ -175,8 +179,8 @@ module.exports = {
       // test-support/ is test code on both sides: tests and helpers may import it, production may
       // not, so a dev-only import behind a helper can't reach production
       // (claude-functional-typescript#32).
-      from: { pathNot: [TEST_FILE, TEST_SUPPORT] },
-      to: { path: [TEST_FILE, TEST_SUPPORT] },
+      from: { pathNot: [TEST_FILE, layer('test-support')] },
+      to: { path: [TEST_FILE, layer('test-support')] },
     },
     // Depth 0 is a package's src/ itself: packages/shared/src/index.ts is a barrel at depth 0,
     // so its barrel-only and own-barrel rules come from perDepth(0)

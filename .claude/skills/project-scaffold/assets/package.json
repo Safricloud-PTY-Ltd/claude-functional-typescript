@@ -19,7 +19,7 @@
     "perf": "vitest run --mode perf --passWithNoTests",
     "test:watch": "vitest",
     "coverage": "vitest run --coverage --mode full",
-    "deps": "depcruise packages",
+    "deps": "depcruise packages && depcruise packages --config .dependency-cruiser.runtime.cjs",
     "deps:graph": "node -e \"require('node:fs').mkdirSync('reports', { recursive: true })\" && depcruise packages --output-type dot | dot -Tsvg -o reports/deps.svg",
     "deadcode": "knip",
     "no-stubs": "git rev-parse --git-dir && (git grep -n --untracked --no-recurse-submodules -e @stub -- packages && exit 1 || exit 0)",
