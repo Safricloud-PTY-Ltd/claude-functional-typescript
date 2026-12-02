@@ -15,8 +15,9 @@ const zlib = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const {
-  browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
+  browserCandidates, findBrowser, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 } = require('./render.cjs');
+const { rootPath, PROFILE_PREFIX } = require('./profiles.cjs');
 
 const SCRIPT = path.join(__dirname, 'render.cjs');
 const REQUIRE_BROWSER = process.env.DESIGN_PREVIEW_REQUIRE_BROWSER === '1';
@@ -87,24 +88,6 @@ describe('findBrowser', () => {
   });
 });
 
-describe('sweepProfiles', () => {
-  test('removes only browser profiles older than the limit', (t) => {
-    const dir = tempDir(t, 'sweep-test-');
-    const make = (name, ageMs) => {
-      fs.mkdirSync(path.join(dir, name, 'Default'), { recursive: true });
-      fs.writeFileSync(path.join(dir, name, 'Default', 'Preferences'), '{}');
-      const when = new Date(Date.now() - ageMs);
-      fs.utimesSync(path.join(dir, name), when, when);
-    };
-    const hour = 60 * 60 * 1000;
-    make(`${PROFILE_PREFIX}old`, 2 * hour);
-    make(`${PROFILE_PREFIX}fresh`, 60 * 1000);
-    make('design-preview', 2 * hour);
-    make('someone-else-old', 2 * hour);
-    assert.equal(sweepProfiles(dir, Date.now(), hour), 1);
-    assert.deepEqual(fs.readdirSync(dir).sort(), ['design-preview', `${PROFILE_PREFIX}fresh`, 'someone-else-old']);
-  });
-});
 
 describe('pageName', () => {
   test('names shots after the file, or after a URL host and path', () => {
@@ -296,16 +279,23 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
     assert.match(missing.stderr, /render: could not load file:.*gone\.html: net::ERR_FILE_NOT_FOUND/);
   });
 
-  test('an --eval that never settles fails at --timeout and leaves no browser behind', async (t) => {
+  test('an --eval that never settles fails at --timeout and leaves no browser and no profile behind', async (t) => {
     const { dir, page, out } = setupPage(t);
     const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir };
+    // Someone else's hour-old entries with the old profile prefix, beside the profile folder:
+    // the run's sweep must not touch them.
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    fs.mkdirSync(path.join(dir, 'design-preview-notes'));
+    fs.writeFileSync(path.join(dir, 'design-preview-notes.txt'), 'mine');
+    for (const name of ['design-preview-notes', 'design-preview-notes.txt']) fs.utimesSync(path.join(dir, name), old, old);
     const started = Date.now();
     const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', 'new Promise(() => {})', '--timeout', '2', '--out', out], { env });
     assert.equal(r.status, 1);
     assert.match(r.stderr, /render: --eval did not settle: Runtime\.evaluate got no answer within 2s/);
     assert.ok(Date.now() - started < 20000, `took ${Date.now() - started}ms`);
     assert.equal(browserProcesses(path.basename(dir)), 0);
-    assert.deepEqual(fs.readdirSync(dir).filter((n) => n.startsWith(PROFILE_PREFIX)), []);
+    assert.deepEqual(fs.readdirSync(rootPath(dir)).filter((n) => n.startsWith(PROFILE_PREFIX)), []);
+    assert.ok(fs.existsSync(path.join(dir, 'design-preview-notes')) && fs.existsSync(path.join(dir, 'design-preview-notes.txt')));
   });
 
   test('a server that never answers fails the run at --timeout, without a crash', async (t) => {

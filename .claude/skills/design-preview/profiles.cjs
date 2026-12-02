@@ -1,0 +1,91 @@
+// Where render.cjs keeps the throwaway browser profiles it makes, and how it clears up the
+// ones a run killed outright left behind. Profiles live in a folder of their own under the
+// temp folder, one per user, and each carries a marker naming the processes that use it.
+// The sweep looks only in that folder, and removes only a profile with that marker, an hour
+// old, whose processes are all gone. Nothing else in the temp folder is ever touched.
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const ROOT_NAME = 'design-preview-profiles';
+const PROFILE_PREFIX = 'profile-';
+const MARKER = '.design-preview-profile';
+
+// The private folder for this user's profiles under tmp. On POSIX, where /tmp is shared, the
+// name carries the user id.
+const rootPath = (tmp) => {
+  const uid = process.getuid?.();
+  return path.join(tmp, uid === undefined ? ROOT_NAME : `${ROOT_NAME}-${uid}`);
+};
+
+// Makes the private folder if it isn't there, and returns it; undefined when the name is
+// taken by something that isn't a folder of ours (a file, a symlink, another user's folder,
+// or one others may write to), so the caller works without it rather than in it.
+const profileRoot = (tmp) => {
+  const root = rootPath(tmp);
+  try {
+    fs.mkdirSync(root, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') return undefined;
+  }
+  const stat = fs.lstatSync(root);
+  if (!stat.isDirectory()) return undefined;
+  const uid = process.getuid?.();
+  if (uid !== undefined && (stat.uid !== uid || (stat.mode & 0o022) !== 0)) return undefined;
+  return root;
+};
+
+const writeMarker = (profile, pids) => fs.writeFileSync(path.join(profile, MARKER), JSON.stringify(pids));
+
+// A fresh profile in root, marked with this process's id.
+const makeProfile = (root) => {
+  const profile = fs.mkdtempSync(path.join(root, PROFILE_PREFIX));
+  writeMarker(profile, { node: process.pid });
+  return profile;
+};
+
+// Adds the browser's process id to the profile's marker.
+const markBrowser = (profile, browserPid) => writeMarker(profile, { node: process.pid, browser: browserPid });
+
+const isAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+};
+
+// The marker's process ids and age, or undefined when there is no readable marker.
+const readMarker = (profile, now) => {
+  try {
+    const file = path.join(profile, MARKER);
+    const pids = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const ids = [pids.node, pids.browser].filter((pid) => pid !== undefined);
+    if (ids.length === 0 || !ids.every((pid) => Number.isSafeInteger(pid) && pid > 0)) return undefined;
+    return { ids, age: now - fs.statSync(file).mtimeMs };
+  } catch {
+    return undefined;
+  }
+};
+
+// Removes the profiles in root that a run killed outright left: marked, older than maxAgeMs,
+// and with every marked process gone. Best effort; returns how many went. alive is for tests.
+const sweepProfiles = (root, now, maxAgeMs, alive = isAlive) => {
+  const stale = fs.readdirSync(root).filter((name) => {
+    if (!name.startsWith(PROFILE_PREFIX)) return false;
+    const marker = readMarker(path.join(root, name), now);
+    return marker !== undefined && marker.age > maxAgeMs && !marker.ids.some(alive);
+  });
+  return stale.filter((name) => {
+    try {
+      fs.rmSync(path.join(root, name), { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }).length;
+};
+
+module.exports = { rootPath, profileRoot, makeProfile, markBrowser, sweepProfiles, PROFILE_PREFIX, MARKER };

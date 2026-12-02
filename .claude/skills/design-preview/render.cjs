@@ -40,7 +40,8 @@
 // exits; on Windows node's job object ends it too. Every protocol call has a timeout, so a
 // page or an --eval that never settles ends the run with an error (--timeout, 30s) instead of
 // holding a browser open for good. A run whose parent process exits stops within a second.
-// Profiles left by a run killed outright are swept by a later run once they are an hour old.
+// Profiles left by a run killed outright are swept by a later run once they are an hour old
+// and their browser is gone, from a folder of their own (profiles.cjs) and nowhere else.
 'use strict';
 
 const { spawn } = require('node:child_process');
@@ -49,8 +50,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const { parseArgs, isUrl, isLocalPage } = require('./args.cjs');
+const { profileRoot, makeProfile, markBrowser, sweepProfiles } = require('./profiles.cjs');
 
-const PROFILE_PREFIX = 'design-preview-';
 const STALE_PROFILE_MS = 60 * 60 * 1000;
 const STARTUP_TIMEOUT_MS = 15000;
 const PARENT_POLL_MS = 1000;
@@ -88,27 +89,6 @@ const findBrowser = ({ platform = process.platform, env = process.env, home = os
     return env.DESIGN_BROWSER;
   }
   return browserCandidates({ platform, env, home }).find((candidate) => exists(candidate));
-};
-
-// Removes profiles older than maxAgeMs that runs killed outright left in dir. Best effort:
-// one still in use, or another user's, stays. Returns how many went.
-const sweepProfiles = (dir, now, maxAgeMs) => {
-  const stale = fs.readdirSync(dir).filter((name) => {
-    if (!name.startsWith(PROFILE_PREFIX)) return false;
-    try {
-      return now - fs.statSync(path.join(dir, name)).mtimeMs > maxAgeMs;
-    } catch {
-      return false;
-    }
-  });
-  return stale.filter((name) => {
-    try {
-      fs.rmSync(path.join(dir, name), { recursive: true, force: true });
-      return true;
-    } catch {
-      return false;
-    }
-  }).length;
 };
 
 // The name the shots are filed under: the file's name, or the URL's host and path.
@@ -218,14 +198,17 @@ const waitForExit = (child, ms) =>
     });
   });
 
-// Starts the browser on a fresh profile. close() asks it to quit, kills it if it doesn't,
-// and removes the profile; it is safe to call more than once.
-const launch = (browserPath, timeoutMs, extraArgs) => {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
+// Starts the browser on a fresh profile, in the private profile folder (profiles.cjs) when
+// there is one, else in a folder of its own in the temp folder, which no sweep touches.
+// close() asks it to quit, kills it if it doesn't, and removes the profile; it is safe to
+// call more than once.
+const launch = ({ browserPath, timeoutMs, root }, extraArgs) => {
+  const profile = root === undefined ? fs.mkdtempSync(path.join(os.tmpdir(), 'design-preview-')) : makeProfile(root);
   const args = ['--headless', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
     '--no-default-browser-check', '--disable-gpu', '--hide-scrollbars', '--disable-extensions', '--mute-audio',
     '--disable-dev-shm-usage', ...extraArgs, 'about:blank'];
   const child = spawn(browserPath, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+  if (root !== undefined && child.pid !== undefined) markBrowser(profile, child.pid);
   let tail = '';
   child.stderr.on('data', (data) => {
     tail = `${tail}${data}`.slice(-1500);
@@ -282,13 +265,14 @@ const unsandboxedRefusal = (page, reason) => {
 // says so on stderr. A browser run as root starts without it: Chrome refuses root otherwise.
 // Without the sandbox the network is off, and a page that isn't a local file is refused.
 // onLaunch hears of each browser as it starts, so a run stopped mid-start can close it.
-const start = async (browserPath, timeoutMs, page, onLaunch) => {
+const start = async (setup, onLaunch) => {
+  const { timeoutMs, page } = setup;
   const refuseUnsandboxed = (reason) => {
     const refusal = unsandboxedRefusal(page, reason);
     if (refusal !== undefined) throw new Error(refusal);
   };
   const attempt = async (extraArgs) => {
-    const browser = launch(browserPath, timeoutMs, extraArgs);
+    const browser = launch(setup, extraArgs);
     onLaunch(browser);
     try {
       // A cold browser can take seconds to answer at all; that is its start, not the page's.
@@ -458,7 +442,8 @@ const main = async (argv) => {
   const cacheRoot = fs.existsSync('node_modules') ? path.join('node_modules', '.cache') : os.tmpdir();
   const outDir = path.resolve(options.out ?? path.join(cacheRoot, 'design-preview', base));
   fs.mkdirSync(outDir, { recursive: true });
-  sweepProfiles(os.tmpdir(), Date.now(), STALE_PROFILE_MS);
+  const root = profileRoot(os.tmpdir());
+  if (root !== undefined) sweepProfiles(root, Date.now(), STALE_PROFILE_MS);
 
   // Set up before the browser starts, so that a run stopped while it starts closes it too.
   let browser;
@@ -471,7 +456,7 @@ const main = async (argv) => {
   let meta;
   let problems;
   try {
-    await start(browserPath, options.timeout * 1000, options.page, (launched) => {
+    await start({ browserPath, timeoutMs: options.timeout * 1000, page: options.page, root }, (launched) => {
       browser = launched;
     });
     problems = watchProblems(browser.cdp);
@@ -487,7 +472,7 @@ const main = async (argv) => {
 };
 
 module.exports = {
-  browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
+  browserCandidates, findBrowser, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 };
 
 if (require.main === module) {
