@@ -3,13 +3,6 @@
 // screenshots an agent can open with the Read tool. It exists so the designer can look at
 // what it drew before the owner does.
 //
-// It drives the browser over the DevTools protocol instead of `chrome --screenshot`, because
-// the command-line screenshot can't be trusted for this (measured on Windows, Chrome,
-// 2026-11-17): the window has a minimum width, so a "390px" shot is a crop of a wider
-// layout, and the page follows the system's colour scheme whatever flag is passed. Here the
-// viewport and `prefers-color-scheme` are set exactly, and the page can be put into a state
-// first (`--eval`). No dependencies: Node 24 has WebSocket built in.
-//
 // usage: node .claude/skills/design-preview/render.cjs <page.html | url> [options]
 //   --widths 390,1280     viewport widths, one set of shots per width (default 390,1280)
 //   --height <px>         viewport height (default 844 at widths up to 600, else 800)
@@ -20,155 +13,343 @@
 //   --full                capture the whole page as viewport-height tiles (at most 8), not
 //                         only the first screenful
 //   --wait <ms>           settle time after load and after --eval (default 400)
-//   --out <dir>           output folder (default node_modules/.cache/design-preview/<page>/,
-//                         which git ignores; the system temp dir if there is no node_modules)
-// Set DESIGN_BROWSER to a browser binary to skip the search.
+//   --timeout <s>         the longest the page's load, an --eval or any other browser call
+//                         may take before the run fails (default 30, at most 120)
+//   --out <dir>          output folder (default node_modules/.cache/design-preview/<page>/,
+//                         which git ignores; the system temp dir if there is no node_modules).
+//                         Not for the designer: its Bash fence refuses --out.
+//   --help                print this and exit
+// DESIGN_BROWSER set to a browser binary skips the search (for people and CI; a designer
+// can't set it).
 //
 // It prints one line per shot: the PNG's path, the viewport, and what it measured. A line
 // with OVERFLOW-X means the page scrolls sideways, and names the elements that stick out
 // past the viewport's right edge, the commonest bug in a page nobody has looked at. "past
 // the right edge" without it means elements cross the edge but the page doesn't scroll:
-// cut off, or inside a deliberate sideways scroller, so look. Console errors and failed
-// requests are listed at the end. Exit 0 when every shot was written, 1 on a usage or
+// cut off, or inside a deliberate sideways scroller, so look. Exceptions, console errors and
+// failed requests are listed at the end. Exit 0 when every shot was written, 1 on a usage or
 // browser error; overflow is reported, not an error.
+//
+// Why DevTools and not `chrome --screenshot` (measured on Windows, Chrome, 2026-11-17): the
+// window has a minimum width, so a "390px" shot is a crop of a wider layout, and the page
+// follows the system's colour scheme whatever flag is passed. Over DevTools the viewport and
+// `prefers-color-scheme` are set exactly.
+//
+// It leaves no browser behind (issue #41; measured 2026-12-02, see SKILL.md). The protocol
+// runs over a pipe, not a port, so a browser whose node process dies sees the pipe close and
+// exits; on Windows node's job object ends it too. Every protocol call has a timeout, so a
+// page or an --eval that never settles ends the run with an error (--timeout, 30s) instead of
+// holding a browser open for good. A run whose parent process exits stops within a second.
+// Profiles left by a run killed outright are swept by a later run once they are an hour old.
 'use strict';
 
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { pathToFileURL, fileURLToPath } = require('node:url');
 
-const die = (message) => {
-  console.error(`render: ${message}`);
-  process.exit(1);
-};
+const PROFILE_PREFIX = 'design-preview-';
+const STALE_PROFILE_MS = 60 * 60 * 1000;
+const STARTUP_TIMEOUT_MS = 15000;
+const PARENT_POLL_MS = 1000;
+const MAX_TILES = 8;
+const NO_BROWSER = 'no Chrome, Edge or Chromium found; install one, or set DESIGN_BROWSER to its binary';
+
+const usageError = (message) => Object.assign(new Error(message), { usage: true });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isWhole = (n, low, high) => Number.isInteger(n) && n >= low && n <= high;
+const isUrl = (page) => /^(https?|file):/i.test(page);
 
 const parseArgs = (argv) => {
-  const options = { widths: [390, 1280], themes: ['light', 'dark'], wait: 400, full: false };
+  const options = { widths: [390, 1280], themes: ['light', 'dark'], wait: 400, timeout: 30, full: false, help: false };
   const rest = [...argv];
   while (rest.length > 0) {
     const arg = rest.shift();
-    const value = () => (rest.length > 0 ? rest.shift() : die(`${arg} needs a value`));
+    const value = () => {
+      if (rest.length === 0) throw usageError(`${arg} needs a value`);
+      const next = rest.shift();
+      if (arg !== '--eval' && next.startsWith('--')) throw usageError(`${arg} needs a value, not ${next}`);
+      return next;
+    };
     if (arg === '--widths') options.widths = value().split(',').map(Number);
     else if (arg === '--height') options.height = Number(value());
     else if (arg === '--themes') options.themes = value().split(',');
     else if (arg === '--eval') options.eval = value();
     else if (arg === '--label') options.label = value().replace(/[^A-Za-z0-9_-]/g, '-');
     else if (arg === '--wait') options.wait = Number(value());
+    else if (arg === '--timeout') options.timeout = Number(value());
     else if (arg === '--out') options.out = value();
     else if (arg === '--full') options.full = true;
-    else if (arg.startsWith('--')) die(`unknown option ${arg}`);
+    else if (arg === '--help' || arg === '-h') options.help = true;
+    else if (arg.startsWith('-')) throw usageError(`unknown option ${arg}`);
     else if (options.page === undefined) options.page = arg;
-    else die(`one page at a time (got ${options.page} and ${arg})`);
+    else throw usageError(`one page at a time (got ${options.page} and ${arg})`);
   }
-  if (options.page === undefined) die('usage: render.cjs <page.html | url> [options]; see the file header');
-  if (options.widths.some((w) => !Number.isInteger(w) || w < 200 || w > 4000)) die('--widths takes whole numbers from 200 to 4000');
-  if (options.themes.some((t) => t !== 'light' && t !== 'dark')) die('--themes takes light and dark');
+  if (options.help) return options;
+  if (options.page === undefined) throw usageError('usage: render.cjs <page.html | url> [options]; --help lists them');
+  if (!options.widths.every((w) => isWhole(w, 200, 4000))) throw usageError('--widths takes whole numbers from 200 to 4000, comma-separated');
+  if (options.height !== undefined && !isWhole(options.height, 200, 4000)) throw usageError('--height takes a whole number from 200 to 4000');
+  if (!options.themes.every((t) => t === 'light' || t === 'dark')) throw usageError('--themes takes light and dark, comma-separated');
+  if (!isWhole(options.wait, 0, 60000)) throw usageError('--wait takes whole milliseconds from 0 to 60000');
+  if (!isWhole(options.timeout, 1, 120)) throw usageError('--timeout takes whole seconds from 1 to 120');
   return options;
 };
 
-const findBrowser = () => {
-  const fromEnv = process.env.DESIGN_BROWSER;
-  if (fromEnv) return fs.existsSync(fromEnv) ? fromEnv : die(`DESIGN_BROWSER is set to ${fromEnv}, which does not exist`);
-  const win = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA]
-    .filter(Boolean)
-    .flatMap((base) => [
-      path.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'),
-      path.join(base, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-      path.join(base, 'Chromium', 'Application', 'chrome.exe'),
-    ]);
-  const mac = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  ];
-  const fixed = [...win, ...mac].find((candidate) => fs.existsSync(candidate));
-  if (fixed) return fixed;
-  const names = ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'];
-  for (const name of names) {
-    const found = spawnSync('which', [name], { encoding: 'utf8' });
-    if (found.status === 0 && found.stdout.trim()) return found.stdout.trim();
+// Every place a browser is looked for, in order: Chrome, then Edge, then Chromium.
+const browserCandidates = ({ platform, env, home }) => {
+  if (platform === 'win32') {
+    const bases = [env.PROGRAMFILES, env['PROGRAMFILES(X86)'], env.LOCALAPPDATA].filter(Boolean);
+    return [['Google', 'Chrome'], ['Microsoft', 'Edge'], ['Chromium']].flatMap((vendor) =>
+      bases.map((base) => path.win32.join(base, ...vendor, 'Application', vendor[0] === 'Microsoft' ? 'msedge.exe' : 'chrome.exe')));
   }
-  return die('no Chrome, Edge or Chromium found; install one or set DESIGN_BROWSER to its binary');
+  if (platform === 'darwin') {
+    return ['Google Chrome', 'Microsoft Edge', 'Chromium'].flatMap((app) =>
+      ['/Applications', path.posix.join(home, 'Applications')].map((dir) => path.posix.join(dir, `${app}.app`, 'Contents', 'MacOS', app)));
+  }
+  // Snap's own directories are left off PATH and tried last: a snap browser has a private
+  // /tmp and can't see the profile made for it. Ubuntu's /usr/bin/chromium-browser is a
+  // wrapper that runs the snap, so Chromium comes after Chrome and Edge.
+  const dirs = (env.PATH ?? '').split(':').filter((dir) => dir && !dir.startsWith('/snap/'));
+  const onPath = (names) => names.flatMap((name) => dirs.map((dir) => path.posix.join(dir, name)));
+  return ['/opt/google/chrome/chrome', ...onPath(['google-chrome', 'google-chrome-stable']),
+    '/opt/microsoft/msedge/msedge', ...onPath(['microsoft-edge', 'microsoft-edge-stable']),
+    ...onPath(['chromium', 'chromium-browser']), '/snap/bin/chromium'];
 };
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const launch = async (browser) => {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'design-preview-'));
-  const child = spawn(
-    browser,
-    ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run',
-      '--no-default-browser-check', '--disable-gpu', '--hide-scrollbars', '--disable-extensions', 'about:blank'],
-    { stdio: 'ignore' },
-  );
-  const portFile = path.join(profile, 'DevToolsActivePort');
-  for (let tries = 0; tries < 100 && !fs.existsSync(portFile); tries += 1) await sleep(100);
-  if (!fs.existsSync(portFile)) {
-    child.kill();
-    die(`${browser} did not open a DevTools port within 10s`);
+// The browser to use, or undefined when there is none. DESIGN_BROWSER wins, and must exist.
+const findBrowser = ({ platform = process.platform, env = process.env, home = os.homedir(), exists = fs.existsSync } = {}) => {
+  if (env.DESIGN_BROWSER) {
+    if (!exists(env.DESIGN_BROWSER)) throw new Error(`DESIGN_BROWSER is set to ${env.DESIGN_BROWSER}, which does not exist`);
+    return env.DESIGN_BROWSER;
   }
-  const [port, wsPath] = fs.readFileSync(portFile, 'utf8').trim().split('\n');
-  const close = () => {
-    child.kill();
+  return browserCandidates({ platform, env, home }).find((candidate) => exists(candidate));
+};
+
+// Removes profiles older than maxAgeMs that runs killed outright left in dir. Best effort:
+// one still in use, or another user's, stays. Returns how many went.
+const sweepProfiles = (dir, now, maxAgeMs) => {
+  const stale = fs.readdirSync(dir).filter((name) => {
+    if (!name.startsWith(PROFILE_PREFIX)) return false;
     try {
-      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+      return now - fs.statSync(path.join(dir, name)).mtimeMs > maxAgeMs;
     } catch {
-      // The browser can hold the profile for a moment after it is killed; the temp dir is the OS's to clear.
+      return false;
+    }
+  });
+  return stale.filter((name) => {
+    try {
+      fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }).length;
+};
+
+// The name the shots are filed under: the file's name, or the URL's host and path.
+const pageName = (page) => {
+  const slug = (text) => text.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'page';
+  if (!isUrl(page)) return slug(path.basename(page).replace(/\.[^.]+$/, ''));
+  const url = new URL(page);
+  if (url.protocol === 'file:') return slug(path.basename(fileURLToPath(url)).replace(/\.[^.]+$/, ''));
+  return slug(`${url.host}${url.pathname}`);
+};
+
+// The DevTools protocol over the browser's pipe: JSON messages ended by a NUL byte, written to
+// its fd 3 and read from its fd 4. Every call times out; the browser exiting fails them all.
+const connectPipe = (child, stderrTail, defaultTimeoutMs) => {
+  const pending = new Map();
+  const listeners = new Set();
+  const waiters = new Set();
+  let nextId = 1;
+  let partial = [];
+  let gone;
+  const failAll = (error) => {
+    gone ??= error;
+    pending.forEach(({ fail }) => fail(gone));
+    pending.clear();
+    waiters.forEach((fail) => fail(gone));
+  };
+  const dispatch = (message) => {
+    const waiting = message.id === undefined ? undefined : pending.get(message.id);
+    if (waiting) {
+      pending.delete(message.id);
+      if (message.error) waiting.fail(new Error(`${waiting.method}: ${message.error.message}`));
+      else waiting.done(message.result);
+    } else if (message.method) {
+      listeners.forEach((listener) => listener(message));
     }
   };
-  return { url: `ws://127.0.0.1:${port}${wsPath}`, close };
+  child.on('error', (error) => failAll(new Error(`could not start the browser: ${error.message}`)));
+  // Its last words on stderr say why it exited (a sandbox it can't use, say), and can arrive
+  // just after the exit itself: wait for them briefly.
+  child.on('exit', (code, signal) => {
+    const report = () => failAll(new Error(`the browser exited (${signal ?? `code ${code}`})${stderrTail() ? `: ${stderrTail()}` : ''}`));
+    if (child.stderr.readableEnded) return report();
+    child.stderr.once('end', report);
+    setTimeout(report, 300).unref();
+  });
+  child.stdio[3].on('error', () => {});
+  // A screenshot arrives as megabytes of base64 in many chunks: each chunk is scanned once.
+  child.stdio[4].on('data', (chunk) => {
+    let start = 0;
+    for (let end = chunk.indexOf(0); end !== -1; end = chunk.indexOf(0, start)) {
+      partial.push(chunk.subarray(start, end));
+      const text = Buffer.concat(partial).toString('utf8');
+      partial = [];
+      start = end + 1;
+      dispatch(JSON.parse(text));
+    }
+    if (start < chunk.length) partial.push(chunk.subarray(start));
+  });
+  const send = (method, params = {}, { sessionId, timeoutMs = defaultTimeoutMs } = {}) =>
+    new Promise((resolve, reject) => {
+      if (gone) return reject(gone);
+      const id = nextId;
+      nextId += 1;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`${method} got no answer within ${timeoutMs / 1000}s`));
+      }, timeoutMs);
+      const settle = (fn) => (value) => {
+        clearTimeout(timer);
+        fn(value);
+      };
+      pending.set(id, { method, done: settle(resolve), fail: settle(reject) });
+      child.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
+    });
+  // Waits for one event. The promise is marked handled at once, because a caller awaits it
+  // only after other calls: a rejection in between must not crash the run past its finally.
+  const once = (method, timeoutMs) => {
+    const waiting = new Promise((resolve, reject) => {
+      const finish = (settle, value) => {
+        clearTimeout(timer);
+        listeners.delete(listener);
+        waiters.delete(fail);
+        settle(value);
+      };
+      const listener = (message) => {
+        if (message.method === method) finish(resolve, message.params);
+      };
+      const fail = (error) => finish(reject, error);
+      const timer = setTimeout(() => fail(new Error(`timed out after ${timeoutMs / 1000}s waiting for ${method}`)), timeoutMs);
+      if (gone) return fail(gone);
+      listeners.add(listener);
+      waiters.add(fail);
+    });
+    waiting.catch(() => {});
+    return waiting;
+  };
+  return { send, once, on: (listener) => listeners.add(listener) };
 };
 
-const connect = (url) =>
-  new Promise((resolve, reject) => {
-    const socket = new WebSocket(url);
-    const pending = new Map();
-    const listeners = new Set();
-    let nextId = 1;
-    socket.addEventListener('error', () => reject(new Error(`could not connect to ${url}`)));
-    socket.addEventListener('message', (event) => {
-      const message = JSON.parse(event.data);
-      if (message.id !== undefined && pending.has(message.id)) {
-        const { done, fail } = pending.get(message.id);
-        pending.delete(message.id);
-        if (message.error) fail(new Error(message.error.message));
-        else done(message.result);
-      } else if (message.method) {
-        listeners.forEach((listener) => listener(message));
-      }
+const waitForExit = (child, ms) =>
+  new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve(true);
+    const timer = setTimeout(() => resolve(false), ms);
+    child.once('exit', () => {
+      clearTimeout(timer);
+      resolve(true);
     });
-    socket.addEventListener('open', () =>
-      resolve({
-        send: (method, params = {}, sessionId) =>
-          new Promise((done, fail) => {
-            const id = nextId;
-            nextId += 1;
-            pending.set(id, { done, fail });
-            socket.send(JSON.stringify({ id, method, params, sessionId }));
-          }),
-        on: (listener) => listeners.add(listener),
-        once: (method, timeoutMs) =>
-          new Promise((done, fail) => {
-            const timer = setTimeout(() => {
-              listeners.delete(listener);
-              fail(new Error(`timed out after ${timeoutMs}ms waiting for ${method}`));
-            }, timeoutMs);
-            const listener = (message) => {
-              if (message.method !== method) return;
-              clearTimeout(timer);
-              listeners.delete(listener);
-              done(message.params);
-            };
-            listeners.add(listener);
-          }),
-        close: () => socket.close(),
-      }),
-    );
   });
 
-// Runs in the page: the layout's real size, and what sticks out past the right edge.
+// Starts the browser on a fresh profile. close() asks it to quit, kills it if it doesn't,
+// and removes the profile; it is safe to call more than once.
+const launch = (browserPath, timeoutMs, extraArgs) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), PROFILE_PREFIX));
+  const args = ['--headless', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
+    '--no-default-browser-check', '--disable-gpu', '--hide-scrollbars', '--disable-extensions', '--mute-audio',
+    '--disable-dev-shm-usage', ...extraArgs, 'about:blank'];
+  const child = spawn(browserPath, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+  let tail = '';
+  child.stderr.on('data', (data) => {
+    tail = `${tail}${data}`.slice(-1500);
+  });
+  const cdp = connectPipe(child, () => tail.trim(), timeoutMs);
+  let closing;
+  const close = () => {
+    closing ??= (async () => {
+      if (!(await waitForExit(child, 0))) {
+        await cdp.send('Browser.close', {}, { timeoutMs: 3000 }).catch(() => {});
+        if (!(await waitForExit(child, 3000))) {
+          child.kill('SIGKILL');
+          await waitForExit(child, 3000);
+        }
+      }
+      try {
+        fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {
+        // A profile still held is swept by a later run once it is stale.
+      }
+    })();
+    return closing;
+  };
+  return { cdp, close };
+};
+
+// A browser that dies before its first answer naming its sandbox or namespaces couldn't
+// start its sandbox: Ubuntu 23.10 and later restrict the user namespaces it needs ("No usable
+// sandbox"), and Docker's default seccomp profile does the same to a non-root user. There
+// Alpine's Chromium 158 said "Failed to move to new namespace" and then, depending on a race,
+// "setuid sandbox: failed to move to new namespaces" or "Failed to receive boot message from
+// zygote" (measured 2026-12-02), so the first line is the one to match.
+const SANDBOX_FAILURE = /sandbox|namespace/i;
+
+// Launches the browser and makes the first call, which proves it speaks the protocol and
+// stops downloads (a page or an --eval must not save a file anywhere). On Linux, a browser
+// that exits because its sandbox can't start is launched once more without it, and the run
+// says so on stderr. A browser run as root starts without it: Chrome refuses root otherwise.
+// onLaunch hears of each browser as it starts, so a run stopped mid-start can close it.
+const start = async (browserPath, timeoutMs, onLaunch) => {
+  const attempt = async (extraArgs) => {
+    const browser = launch(browserPath, timeoutMs, extraArgs);
+    onLaunch(browser);
+    try {
+      // A cold browser can take seconds to answer at all; that is its start, not the page's.
+      await browser.cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, { timeoutMs: Math.max(timeoutMs, STARTUP_TIMEOUT_MS) });
+      return browser;
+    } catch (error) {
+      await browser.close();
+      throw error;
+    }
+  };
+  const rootArgs = process.getuid?.() === 0 ? ['--no-sandbox'] : [];
+  try {
+    return await attempt(rootArgs);
+  } catch (error) {
+    if (process.platform !== 'linux' || rootArgs.length > 0 || !SANDBOX_FAILURE.test(error.message)) throw error;
+    console.error('render: note: the browser sandbox is unavailable on this machine (unprivileged user namespaces are restricted); rendering without it');
+    return attempt(['--no-sandbox']);
+  }
+};
+
+// Calls onGone once if the process that started this one exits. On POSIX that is the shell
+// the Bash tool ran, so a killed shell stops the run within a second. Under Git Bash on
+// Windows the parent is a bash stub that outlives a killed shell, so there the bound is the
+// per-call timeout. Returns a function that stops watching.
+const watchParent = (onGone) => {
+  // process.ppid is read once at startup, not live, so the parent's own liveness is polled.
+  const parent = process.ppid;
+  const isAlive = () => {
+    try {
+      process.kill(parent, 0);
+      return true;
+    } catch (error) {
+      return error.code === 'EPERM';
+    }
+  };
+  const timer = setInterval(() => {
+    if (isAlive()) return;
+    clearInterval(timer);
+    onGone();
+  }, PARENT_POLL_MS);
+  timer.unref();
+  return () => clearInterval(timer);
+};
+
+// Runs in the page: the layout's real size, what sticks out past the right edge, and whether
+// the page has a viewport meta tag.
 const MEASURE = `(() => {
   const vw = document.documentElement.clientWidth;
   const out = [];
@@ -180,88 +361,145 @@ const MEASURE = `(() => {
       out.push(el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls + ' (right ' + Math.round(r.right) + ')');
     }
   }
-  return JSON.stringify({ vw, sw: document.documentElement.scrollWidth, sh: document.documentElement.scrollHeight, out: out.slice(0, 6), more: Math.max(0, out.length - 6) });
+  const meta = document.querySelector('meta[name="viewport" i]') !== null;
+  return JSON.stringify({ vw, sw: document.documentElement.scrollWidth, sh: document.documentElement.scrollHeight, out: out.slice(0, 6), more: Math.max(0, out.length - 6), meta });
 })()`;
 
-const main = async () => {
-  const options = parseArgs(process.argv.slice(2));
-  const isUrl = /^(https?|file):/i.test(options.page);
-  if (!isUrl && !fs.existsSync(options.page)) die(`${options.page} does not exist`);
-  const target = isUrl ? options.page : pathToFileURL(path.resolve(options.page)).href;
-  const base = isUrl ? 'page' : path.basename(options.page).replace(/\.[^.]+$/, '');
+// Collects exceptions, console errors and failed requests from the page's events.
+const watchProblems = (cdp) => {
+  const problems = new Set();
+  const urls = new Map();
+  const short = (url) => (url.length > 160 ? `${url.slice(0, 157)}...` : url);
+  cdp.on(({ method, params }) => {
+    if (method === 'Runtime.exceptionThrown') {
+      problems.add(`exception: ${params.exceptionDetails.exception?.description ?? params.exceptionDetails.text}`);
+    } else if (method === 'Runtime.consoleAPICalled' && params.type === 'error') {
+      problems.add(`console.error: ${params.args.map((a) => a.value ?? a.description ?? '').join(' ')}`);
+    } else if (method === 'Network.requestWillBeSent') {
+      urls.set(params.requestId, params.request.url);
+    } else if (method === 'Network.loadingFailed' && !params.canceled) {
+      problems.add(`request failed: ${params.errorText} ${short(urls.get(params.requestId) ?? '')} (${params.type})`);
+    } else if (method === 'Network.responseReceived' && params.response.status >= 400) {
+      problems.add(`request failed: HTTP ${params.response.status} ${short(params.response.url)} (${params.type})`);
+    }
+  });
+  return problems;
+};
+
+const describeOverflow = (measured) => {
+  const past = `${measured.out.join(', ')}${measured.more ? ` and ${measured.more} more` : ''}`;
+  if (measured.sw > measured.vw + 1) return `  OVERFLOW-X: page is ${measured.sw}px wide in a ${measured.vw}px viewport; sticking out: ${past}`;
+  return measured.out.length > 0 ? `  past the right edge (cut off, unless inside a sideways scroller): ${past}` : '';
+};
+
+// Loads the page once per width and theme, puts it in its state, measures it, and writes the
+// shots. Returns whether every load had a viewport meta tag.
+const shoot = async (cdp, { options, target, base, outDir }) => {
+  const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const send = (method, params, timeoutMs) => cdp.send(method, params, { sessionId, timeoutMs });
+  await send('Page.enable');
+  await send('Runtime.enable');
+  await send('Network.enable');
+  const documentStatus = new Map();
+  cdp.on(({ method, params }) => {
+    if (method === 'Network.responseReceived' && params.type === 'Document') documentStatus.set(params.requestId, params.response.status);
+  });
+  let meta = true;
+  for (const width of options.widths) {
+    const height = options.height ?? (width <= 600 ? 844 : 800);
+    for (const theme of options.themes) {
+      // mobile: false lays the page out at exactly `width`. With mobile: true a page with no
+      // viewport meta tag is laid out 980px wide and the shot is a crop of it, and an Artifact
+      // page has no such tag in its file: its host adds one when it publishes.
+      await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
+      await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
+      const loaded = cdp.once('Page.loadEventFired', options.timeout * 1000);
+      const navigation = await send('Page.navigate', { url: target });
+      // Otherwise the shot would be of the browser's error page, and the run would exit 0.
+      if (navigation.errorText) throw new Error(`could not load ${target}: ${navigation.errorText}`);
+      await loaded;
+      const status = documentStatus.get(navigation.loaderId);
+      if (status >= 400) throw new Error(`${target} answered HTTP ${status}`);
+      await send('Runtime.evaluate', { expression: 'document.fonts.ready.then(() => true)', awaitPromise: true });
+      await sleep(options.wait);
+      if (options.eval !== undefined) {
+        const ran = await send('Runtime.evaluate', { expression: options.eval, awaitPromise: true }).catch((error) => {
+          throw new Error(`--eval did not settle: ${error.message}`);
+        });
+        if (ran.exceptionDetails) throw new Error(`--eval threw: ${ran.exceptionDetails.exception?.description ?? ran.exceptionDetails.text}`);
+        await sleep(options.wait);
+      }
+      const measured = JSON.parse((await send('Runtime.evaluate', { expression: MEASURE, returnByValue: true })).result.value);
+      meta = meta && measured.meta;
+      const pages = Math.max(1, Math.ceil(measured.sh / height));
+      const tiles = options.full ? Math.min(MAX_TILES, pages) : 1;
+      for (let tile = 0; tile < tiles; tile += 1) {
+        const shot = await send('Page.captureScreenshot', {
+          format: 'png',
+          captureBeyondViewport: true,
+          clip: { x: 0, y: tile * height, width, height, scale: 1 },
+        });
+        const name = [base, options.label, width, theme, tiles > 1 ? `part${tile + 1}of${tiles}` : undefined].filter(Boolean).join('-');
+        const file = path.join(outDir, `${name}.png`);
+        fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
+        console.log(`${file.split(path.sep).join('/')}  ${width}x${height} ${theme}, page height ${measured.sh}px${describeOverflow(measured)}`);
+      }
+      if (options.full && pages > MAX_TILES) console.log(`  (page is taller than ${MAX_TILES} screens; the rest was not captured)`);
+    }
+  }
+  return meta;
+};
+
+const printHelp = () => {
+  const header = fs.readFileSync(__filename, 'utf8').split('\n').slice(1);
+  console.log(header.slice(0, header.findIndex((line) => !line.startsWith('//'))).map((line) => line.replace(/^\/\/ ?/, '')).join('\n'));
+};
+
+const main = async (argv) => {
+  const options = parseArgs(argv);
+  if (options.help) return printHelp();
+  if (!isUrl(options.page) && !fs.existsSync(options.page)) throw usageError(`${options.page} does not exist`);
+  const browserPath = findBrowser();
+  if (browserPath === undefined) throw new Error(NO_BROWSER);
+  const target = isUrl(options.page) ? options.page : pathToFileURL(path.resolve(options.page)).href;
+  const base = pageName(options.page);
   const cacheRoot = fs.existsSync('node_modules') ? path.join('node_modules', '.cache') : os.tmpdir();
   const outDir = path.resolve(options.out ?? path.join(cacheRoot, 'design-preview', base));
   fs.mkdirSync(outDir, { recursive: true });
+  sweepProfiles(os.tmpdir(), Date.now(), STALE_PROFILE_MS);
 
-  const browser = await launch(findBrowser());
-  const problems = [];
+  // Set up before the browser starts, so that a run stopped while it starts closes it too.
+  let browser;
+  const stop = (code, reason) => {
+    console.error(`render: ${reason}; closing the browser`);
+    (browser ? browser.close() : Promise.resolve()).finally(() => process.exit(code));
+  };
+  [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]].forEach(([signal, code]) => process.once(signal, () => stop(code, `got ${signal}`)));
+  const unwatch = watchParent(() => stop(1, 'the process that started this run has exited'));
+  let meta;
+  let problems;
   try {
-    const cdp = await connect(browser.url);
-    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
-    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-    const send = (method, params) => cdp.send(method, params, sessionId);
-    cdp.on((message) => {
-      if (message.method === 'Runtime.exceptionThrown') {
-        problems.push(`exception: ${message.params.exceptionDetails.exception?.description ?? message.params.exceptionDetails.text}`);
-      } else if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
-        problems.push(`console.error: ${message.params.args.map((a) => a.value ?? a.description ?? '').join(' ')}`);
-      } else if (message.method === 'Network.loadingFailed' && !message.params.canceled) {
-        problems.push(`request failed: ${message.params.errorText} (${message.params.type})`);
-      }
+    await start(browserPath, options.timeout * 1000, (launched) => {
+      browser = launched;
     });
-    await send('Page.enable');
-    await send('Runtime.enable');
-    await send('Network.enable');
-
-    for (const width of options.widths) {
-      const height = options.height ?? (width <= 600 ? 844 : 800);
-      for (const theme of options.themes) {
-        // mobile: false lays the page out at exactly `width`. With mobile: true a page with no
-        // viewport meta tag is laid out 980px wide and the shot is a crop of it, and an
-        // Artifact page has no such tag in its file: its host adds one when it publishes.
-        await send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
-        await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] });
-        const loaded = cdp.once('Page.loadEventFired', 20000);
-        await send('Page.navigate', { url: target });
-        await loaded;
-        await send('Runtime.evaluate', { expression: 'document.fonts.ready.then(() => true)', awaitPromise: true });
-        await sleep(options.wait);
-        if (options.eval) {
-          const ran = await send('Runtime.evaluate', { expression: options.eval, awaitPromise: true });
-          if (ran.exceptionDetails) throw new Error(`--eval threw: ${ran.exceptionDetails.exception?.description ?? ran.exceptionDetails.text}`);
-          await sleep(options.wait);
-        }
-        const measured = JSON.parse((await send('Runtime.evaluate', { expression: MEASURE, returnByValue: true })).result.value);
-        const tiles = options.full ? Math.min(8, Math.ceil(measured.sh / height)) : 1;
-        for (let tile = 0; tile < tiles; tile += 1) {
-          const shot = await send('Page.captureScreenshot', {
-            format: 'png',
-            captureBeyondViewport: true,
-            clip: { x: 0, y: tile * height, width, height, scale: 1 },
-          });
-          const name = [base, options.label, width, theme, tiles > 1 ? `part${tile + 1}of${tiles}` : undefined].filter(Boolean).join('-');
-          const file = path.join(outDir, `${name}.png`);
-          fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
-          const past = `${measured.out.join(', ')}${measured.more ? ` and ${measured.more} more` : ''}`;
-          const overflow = measured.sw > measured.vw + 1
-            ? `  OVERFLOW-X: page is ${measured.sw}px wide in a ${measured.vw}px viewport; sticking out: ${past}`
-            : measured.out.length > 0
-              ? `  past the right edge (cut off, unless inside a sideways scroller): ${past}`
-              : '';
-          console.log(`${file.split(path.sep).join('/')}  ${width}x${height} ${theme}, page height ${measured.sh}px${overflow}`);
-        }
-        if (options.full && Math.ceil(measured.sh / height) > 8) console.log(`  (page is taller than 8 screens; the rest was not captured)`);
-      }
-    }
-    cdp.close();
+    problems = watchProblems(browser.cdp);
+    meta = await shoot(browser.cdp, { options, target, base, outDir });
   } finally {
-    browser.close();
+    unwatch();
+    await browser?.close();
   }
-  if (!isUrl && !/<meta[^>]+name=["']?viewport["'\s>]/i.test(fs.readFileSync(options.page, 'utf8'))) {
-    console.log('note: the file has no viewport meta tag. An Artifact page gets one from its host; a page served on its own needs one, or phones lay it out 980px wide.');
+  if (!meta) {
+    console.log('note: the page has no viewport meta tag. An Artifact page gets one from its host; a page served on its own needs one, or phones lay it out 980px wide.');
   }
-  const unique = [...new Set(problems)];
-  console.log(unique.length === 0 ? 'no console errors or failed requests' : `page problems (${unique.length}):\n  ${unique.join('\n  ')}`);
+  console.log(problems.size === 0 ? 'no console errors or failed requests' : `page problems (${problems.size}):\n  ${[...problems].join('\n  ')}`);
 };
 
-main().catch((error) => die(error.message));
+module.exports = { parseArgs, browserCandidates, findBrowser, sweepProfiles, pageName, PROFILE_PREFIX, NO_BROWSER };
+
+if (require.main === module) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(`render: ${error.message}`);
+    process.exitCode = 1;
+  });
+}
