@@ -379,10 +379,16 @@ Adding a package; what was measured is in its Versions, 2026-12-02), and React c
     objects.
   - Never assert that a library's rebuilt output equals a generated input: zod drops a nested
     `__proto__`, and JSON can't carry `-0`. Assert acceptance and the real round trip.
-  - A hostile fixture (a throwing getter, a proxy whose trap throws, a revoked proxy) carries
-    an own `fc.toStringMethod` that returns its name, and a proxy's trap lets that key
-    through. Without it a failing `fc.assert` reports only the fixture's own error, with no
-    seed, path or counterexample.
+  - A hostile fixture that fast-check generates (a throwing getter, a proxy whose trap
+    throws) carries an own `fc.toStringMethod` that returns its name, and a proxy's trap lets
+    that key through. Without it a failing `fc.assert` reports only the fixture's own error,
+    with no seed, path or counterexample.
+  - A revoked proxy can't be generated: it refuses every operation, its label and
+    fast-check's own `in` check included, so a failing property over one ends in "Cannot
+    perform 'has' on a proxy that has been revoked". Test a bare revoked proxy as a named
+    case. To generate one, use a live proxy over a labelled target whose `get` forwards every
+    other key to the revoked proxy, as `test-support/anyCause.ts` does: its reads still throw
+    the revoked proxy's `TypeError`, and a failure still prints its seed and path.
 - **Never hand a Vitest matcher a hostile or near-limit value.** When the assertion fails,
   the matcher formats the value, and the formatting throws instead: `expect(revoked).toBe(x)`
   failed with "Cannot perform 'has' on a proxy that has been revoked", not with the assertion.

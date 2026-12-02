@@ -106,9 +106,10 @@ for the architect's review, not something to silence. Turn a rule to `warn` only
 comment saying which contribution turns it back to `error`.
 
 A project bootstrapped before 2026-12-02 gets this skill with a `--force` upgrade, but not the
-configs it describes. To take that day's fixes, copy from `assets/` (this list is every asset
-the change touched; `git diff` of `assets/` against the earlier scaffold shows the same 23
-files):
+configs it describes. To take that day's fixes, copy from `assets/` what this list names.
+To see what else differs, compare each root file with its copy under the upgraded
+`.claude/skills/project-scaffold/assets/` (`git diff --no-index lefthook.yml
+.claude/skills/project-scaffold/assets/lefthook.yml`, and so on):
 - whole, then put back the project's own additions (a react-hooks block, say):
   `.dependency-cruiser.cjs` (core, shell, ui and test-support matched below `src/`, the core
   and test rules, `ui-is-the-edge`, `max-depth-module`, `dist/` excluded,
@@ -121,7 +122,9 @@ files):
   through both `#shared` and `#<domain>`. First remove any knip pin and its Dependabot
   `ignore`, because knip before 6.45 refuses the line;
 - in `stryker.config.json`, the `test-support` exclude; in `vitest.config.ts`, the coverage
-  exclude's `main.{ts,tsx}`;
+  exclude's `main.{ts,tsx}`; in `lefthook.yml`, `tsx` in the format and lint globs;
+- in `.github/workflows/ci.yml`, the comment above `pnpm check`'s `NODE_OPTIONS` (16 GB
+  public runners, 8 GB private; the value is unchanged);
 - in `.github/dependabot.yml`, the `ignore` list: `@types/node` majors and `typescript`
   majors. Then `pnpm add -Dw @types/node@^24` and, if a TypeScript 7 got in,
   `pnpm add -Dw typescript@6`;
