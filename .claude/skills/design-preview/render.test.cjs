@@ -13,7 +13,9 @@ const path = require('node:path');
 const zlib = require('node:zlib');
 const { spawn, spawnSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
-const { parseArgs, browserCandidates, findBrowser, sweepProfiles, pageName, PROFILE_PREFIX, NO_BROWSER } = require('./render.cjs');
+const {
+  parseArgs, browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
+} = require('./render.cjs');
 
 const SCRIPT = path.join(__dirname, 'render.cjs');
 const REQUIRE_BROWSER = process.env.DESIGN_PREVIEW_REQUIRE_BROWSER === '1';
@@ -155,6 +157,23 @@ describe('pageName', () => {
     assert.equal(pageName(path.join('work', 'design', 'Option B!.html')), 'Option-B');
     assert.equal(pageName('https://claude.ai/public/artifacts/abc-123'), 'claude-ai-public-artifacts-abc-123');
     assert.equal(pageName('https://example.com/'), 'example-com');
+  });
+});
+
+describe('without the sandbox', () => {
+  test('only a local page may be rendered, never one from the network', () => {
+    assert.equal(unsandboxedRefusal('design/option-a.html', 'running as root'), undefined);
+    assert.equal(unsandboxedRefusal('file:///tmp/option-a.html', 'running as root'), undefined);
+    for (const page of ['https://example.com/', 'http://127.0.0.1:8080/x.html', 'HTTPS://EXAMPLE.COM']) {
+      assert.match(unsandboxedRefusal(page, 'running as root'), /^refused: .* is not a local file, .*\(running as root\)\. Pages from the network are never rendered unsandboxed\./);
+    }
+  });
+
+  test('the browser gets no network, loopback and WebRTC included', () => {
+    assert.ok(UNSANDBOXED_ARGS.includes('--no-sandbox'));
+    assert.ok(UNSANDBOXED_ARGS.some((a) => a.startsWith('--proxy-server=')));
+    assert.ok(UNSANDBOXED_ARGS.includes('--proxy-bypass-list=<-loopback>'));
+    assert.ok(UNSANDBOXED_ARGS.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
   });
 });
 
@@ -348,10 +367,39 @@ describe('a real render', { skip: SKIP, concurrency: true }, () => {
     const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir };
     const r = await render([`http://127.0.0.1:${server.address().port}/`, '--widths', '390', '--themes', 'light', '--timeout', '2', '--out', out], { env });
     assert.equal(r.status, 1);
-    // The last line is the reason (a sandbox note may come before it), and there is no crash.
-    assert.match(r.stderr, /render: (Page\.navigate got no answer within 2s|timed out after 2s waiting for Page\.loadEventFired)\n$/);
+    // The last line is the reason, and there is no crash. Where the browser can't have its
+    // sandbox (root, or a restricted machine), a page from the network is refused instead.
+    assert.match(r.stderr, /render: (Page\.navigate got no answer within 2s|timed out after 2s waiting for Page\.loadEventFired|refused: http:\S+ is not a local file, .*)\n$/);
     assert.doesNotMatch(r.stderr, /node:internal|Unhandled|\n\s+at /);
     assert.equal(browserProcesses(path.basename(dir)), 0);
+  });
+
+  test('a local page reaches the network only while the browser has its sandbox', async (t) => {
+    const { page, out } = setupPage(t);
+    let requests = 0;
+    const server = http.createServer((request, response) => {
+      requests += 1;
+      response.writeHead(404).end();
+    });
+    server.on('connection', (socket) => socket.unref());
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    server.unref();
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const remote = `http://127.0.0.1:${server.address().port}/remote.png`;
+    fs.writeFileSync(page, FIXTURE.replace('missing-image.png', remote));
+    const r = await render([page, '--widths', '390', '--themes', 'light', '--out', out, '--wait', '100']);
+    assert.equal(r.status, 0, r.stderr);
+    const unsandboxed = process.getuid?.() === 0 || /sandbox is unavailable/.test(r.stderr);
+    if (unsandboxed) {
+      assert.equal(requests, 0, 'an unsandboxed browser reached the network');
+      assert.match(r.stdout, new RegExp(`request failed: \\S+ ${remote.replace(/[.]/g, '\\.')}`));
+    } else {
+      assert.ok(requests > 0, 'a sandboxed browser never asked for the remote image');
+      assert.match(r.stdout, new RegExp(`request failed: HTTP 404 ${remote.replace(/[.]/g, '\\.')}`));
+    }
   });
 
   test('a run killed outright leaves no browser behind', async (t) => {

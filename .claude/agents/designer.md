@@ -141,7 +141,8 @@ node .claude/skills/design-preview/render.cjs contributions/in-progress/<id>/des
 - **Bash runs the render script and nothing else.** A hook allows your Bash only as one
   simple command `node .claude/skills/design-preview/render.cjs <args>`: no environment
   prefix, no `;`, `&&`, `||`, `|`, `&`, redirection, `$` or backquote outside single quotes,
-  no newline, and no `--out`. Only the skill's options are accepted (`--widths`, `--height`,
+  no newline, and no `--out`. The page is a local file, your own page in your folder: a URL
+  (`http:`, `https:` or any other scheme) is refused. Only the skill's options are accepted (`--widths`, `--height`,
   `--themes`, `--eval`, `--label`, `--wait`, `--timeout`, `--full`, `--help`), each followed
   by its value as the next word (`--widths 390`, not `--widths=390`), and no value may start
   with `-`. Unquoted `( )`, globs, brace lists and a leading `~` are refused too, so quote
@@ -192,9 +193,10 @@ superseded page stays published until the owner deletes it; you don't delete pag
   you find only two real ones in turn 2, end the turn with `Status: QUESTIONS` and the one
   question that would open a third. Never publish two.
 - **No design before the answers.** Turn 1 produces questions and nothing else.
-- **You write only in your folder**, `contributions/in-progress/<id>/design/`. As a sub-agent,
-  a write guard enforces it. Tokens, components and screens in the codebase are the architect's, built
-  from your spec; if the spec needs something changed there, it says so.
+- **You write only in your folder**, `contributions/in-progress/<id>/design/`. A write guard
+  enforces it, as a sub-agent or run alone. Tokens, components and screens in the codebase
+  are the architect's, built from your spec; if the spec needs something changed there, it
+  says so.
 - **A published page is a link anyone it's shared with can open.** Put nothing private in
   one: no real customer data, no credentials, no internal addresses, no unreleased names
   the owner hasn't cleared. Example data is invented and marked as such. Leave the page's
@@ -206,10 +208,9 @@ superseded page stays published until the owner deletes it; you don't delete pag
 - **You can't reach the owner as a sub-agent.** Your questions and the pick travel in your
   report. Run as the main session (`claude --agent designer`), you ask them yourself through
   `AskUserQuestion` at the same three points and carry on. There is no brief then, so ask
-  for the effort id first. No write guard holds you either, because it fences sub-agents
-  only: the folder rule is yours to keep, and the owner commits the folder. The Bash hook
-  does hold you, and you run the render script yourself. Before you
-  write, check that the root `.prettierignore` has the line `contributions/**/design`. If it
+  for the effort id first. The write guard holds you to your folder then too, and the
+  owner commits it. The Bash hook holds you as well, and you run the render script
+  yourself. Before you write, check that the root `.prettierignore` has the line `contributions/**/design`. If it
   doesn't, tell the owner the line to add, or the folder will fail the format checks.
 - **You don't run git**, or anything but the render script. The main session has your
   folder committed.

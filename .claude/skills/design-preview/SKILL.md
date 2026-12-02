@@ -34,9 +34,10 @@ which shows images.
 `DESIGN_BROWSER`, set to a browser binary, skips the search. It is for people and CI; a
 designer can't set it, because its fence refuses an environment prefix.
 
-**The designer** runs this script and nothing else through Bash, as one simple command with
-the options above except `--out`; a hook holds it to that shape (`designer.md`, **Looking at
-a page**). Every other agent may use `--out` and `DESIGN_BROWSER` as it likes.
+**The designer** runs this script and nothing else through Bash, as one simple command on a
+local page with the options above except `--out`; a hook holds it to that shape and refuses
+a URL as the page (`designer.md`, **Looking at a page**). Every other agent may render a
+URL, and use `--out` and `DESIGN_BROWSER` as it likes.
 
 ## Where the shots go
 
@@ -62,7 +63,11 @@ name. Two runs of one page at the same time write the same paths unless each has
   adds one. A page served on its own needs the tag.
 - **`render: note: the browser sandbox is unavailable`** (Linux only): the machine restricts
   the user namespaces Chrome's sandbox needs (Ubuntu 23.10 and later, most containers), so
-  the run went ahead without the sandbox. The shots are fine.
+  the run went ahead without the sandbox, as it always does when run as root. A browser
+  without its sandbox gets no network: anything the page loads from the network, localhost
+  included, shows as a failed request, and the shots show the page without it. A page that
+  is a URL rather than a local file is refused there, with `render: refused: ...`: pages from
+  the network are never rendered unsandboxed.
 - **Exit 1 with `render: <reason>`**: no shot from that run can be trusted. A page that can't
   be loaded, an HTTP error on the page itself, an `--eval` that throws or never settles, and
   no browser found all end here, with the reason on stderr.
@@ -121,14 +126,17 @@ tiles included (measured, Chrome 158).
 `render.test.cjs` renders a fixture page in whatever browser the machine has, and checks exact
 widths, both themes, overflow with its culprit, a console error, a failed request, `--eval`,
 `--full`, a page that can't be loaded, a server that never answers, an `--eval` that never
-settles, node killed outright, and (Linux and macOS only) a parent that exits. Without a
+settles, node killed outright, (Linux and macOS only) a parent that exits, and that a page
+reaches the network only while the browser has its sandbox. Without a
 browser those tests skip and say so; with `DESIGN_PREVIEW_REQUIRE_BROWSER=1` a missing
 browser fails them, which is how CI runs them. The shell-killed rows of the table, the
 `100vh` behaviour and the profile count were measured by hand, not by the tests.
 
 - **Measured:** Windows 11 with Chrome 158 and Edge 158; Linux in an Alpine container with
   Chromium 158, as root and as a non-root user (the sandbox retry), with every test passing in
-  twelve runs in a row.
+  every run of the final script (seven in a row). There, without the sandbox, a local page's
+  request to a local server never arrived, and a test that checks it went red when the
+  proxy flags were taken out.
 - **Not measured here:** macOS, and Ubuntu with Google Chrome. The browser search covers
   both (`/Applications` and `~/Applications`; `/opt/google/chrome/chrome` and `PATH`), and
   the scaffold repository's CI is set up to run the tests on both. Ubuntu's own `chromium-browser` is

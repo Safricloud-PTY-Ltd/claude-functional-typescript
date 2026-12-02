@@ -296,12 +296,33 @@ const launch = (browserPath, timeoutMs, extraArgs) => {
 // zygote" (measured 2026-12-02), so the first line is the one to match.
 const SANDBOX_FAILURE = /sandbox|namespace/i;
 
+// A browser without its sandbox gets no network either: every request goes to a proxy that
+// isn't there, loopback included, and WebRTC may not go around it. So a local page that
+// pulls in a remote script, image or frame can't put remote content in an unsandboxed
+// browser; those requests fail and are listed as failed requests.
+const UNSANDBOXED_ARGS = ['--no-sandbox', '--proxy-server=127.0.0.1:9', '--proxy-bypass-list=<-loopback>',
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
+
+// Why a page can't be rendered without the sandbox, or undefined when it can: only a local
+// file may be, never a page from the network.
+const unsandboxedRefusal = (page, reason) => {
+  if (!isUrl(page) || /^file:/i.test(page)) return undefined;
+  return `refused: ${page} is not a local file, and the browser can only run without its sandbox here (${reason}). `
+    + 'Pages from the network are never rendered unsandboxed. Save the page to a local .html file and render that '
+    + 'path, or run as a non-root user on a machine where the Chrome sandbox starts.';
+};
+
 // Launches the browser and makes the first call, which proves it speaks the protocol and
 // stops downloads (a page or an --eval must not save a file anywhere). On Linux, a browser
 // that exits because its sandbox can't start is launched once more without it, and the run
 // says so on stderr. A browser run as root starts without it: Chrome refuses root otherwise.
+// Without the sandbox the network is off, and a page that isn't a local file is refused.
 // onLaunch hears of each browser as it starts, so a run stopped mid-start can close it.
-const start = async (browserPath, timeoutMs, onLaunch) => {
+const start = async (browserPath, timeoutMs, page, onLaunch) => {
+  const refuseUnsandboxed = (reason) => {
+    const refusal = unsandboxedRefusal(page, reason);
+    if (refusal !== undefined) throw new Error(refusal);
+  };
   const attempt = async (extraArgs) => {
     const browser = launch(browserPath, timeoutMs, extraArgs);
     onLaunch(browser);
@@ -314,13 +335,17 @@ const start = async (browserPath, timeoutMs, onLaunch) => {
       throw error;
     }
   };
-  const rootArgs = process.getuid?.() === 0 ? ['--no-sandbox'] : [];
+  if (process.getuid?.() === 0) {
+    refuseUnsandboxed('running as root');
+    return attempt(UNSANDBOXED_ARGS);
+  }
   try {
-    return await attempt(rootArgs);
+    return await attempt([]);
   } catch (error) {
-    if (process.platform !== 'linux' || rootArgs.length > 0 || !SANDBOX_FAILURE.test(error.message)) throw error;
-    console.error('render: note: the browser sandbox is unavailable on this machine (unprivileged user namespaces are restricted); rendering without it');
-    return attempt(['--no-sandbox']);
+    if (process.platform !== 'linux' || !SANDBOX_FAILURE.test(error.message)) throw error;
+    refuseUnsandboxed('unprivileged user namespaces are restricted');
+    console.error('render: note: the browser sandbox is unavailable on this machine (unprivileged user namespaces are restricted); rendering without it, with the network off');
+    return attempt(UNSANDBOXED_ARGS);
   }
 };
 
@@ -480,7 +505,7 @@ const main = async (argv) => {
   let meta;
   let problems;
   try {
-    await start(browserPath, options.timeout * 1000, (launched) => {
+    await start(browserPath, options.timeout * 1000, options.page, (launched) => {
       browser = launched;
     });
     problems = watchProblems(browser.cdp);
@@ -495,7 +520,9 @@ const main = async (argv) => {
   console.log(problems.size === 0 ? 'no console errors or failed requests' : `page problems (${problems.size}):\n  ${[...problems].join('\n  ')}`);
 };
 
-module.exports = { parseArgs, browserCandidates, findBrowser, sweepProfiles, pageName, PROFILE_PREFIX, NO_BROWSER };
+module.exports = {
+  parseArgs, browserCandidates, findBrowser, sweepProfiles, pageName, unsandboxedRefusal, UNSANDBOXED_ARGS, PROFILE_PREFIX, NO_BROWSER,
+};
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch((error) => {

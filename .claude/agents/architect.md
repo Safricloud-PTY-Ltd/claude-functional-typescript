@@ -379,9 +379,9 @@ A **`Status: RENDER`** turn can come before 2 or 3: the designer has no Bash in 
 (an edit to an agent file can take a while to reach new spawns) and lists the
 `render.cjs` commands it needs. No hook checks what you run, so check each yourself against
 the fence in `designer.md` (**Looking at a page**): exactly `node
-.claude/skills/design-preview/render.cjs` and its options, no `--out`, no environment prefix,
-no `;`, `&&`, `||`, `|`, `&`, redirection, `$` or backquote outside single quotes. Run those
-as written and resume the designer with the full output; it opens the PNGs itself. A
+.claude/skills/design-preview/render.cjs` on a local page, never a URL, and its options;
+no `--out`, no environment prefix, no `;`, `&&`, `||`, `|`, `&`, redirection, `$` or
+backquote outside single quotes. Run those as written and resume the designer with the full output; it opens the PNGs itself. A
 command of any other shape goes back unrun. The turn never goes to the owner.
 
 A **`Status: BLOCKED`** from the designer (no browser for the render script, no way to
