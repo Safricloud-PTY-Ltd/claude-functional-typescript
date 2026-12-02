@@ -9,6 +9,10 @@ updates:
       # newer majors type APIs that Node 24 doesn't have (claude-functional-typescript#45).
       - dependency-name: '@types/node'
         update-types: ['version-update:semver-major']
+      # typescript stays on 6 (toolchain.json): typescript-eslint's peer range excludes 7 (8.74
+      # accepts >=4.8.4 <6.1.0), so a major update can't pass `pnpm check` until it moves.
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
     groups:
       dev-tooling:
         dependency-type: development
