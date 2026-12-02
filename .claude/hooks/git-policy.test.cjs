@@ -68,7 +68,7 @@ test('help in every allowed shape, for every sub-agent that is not the git manag
     'gh help ext', 'gh copilot --help', 'gh auth -h', 'gh auth status --help', 'gh repo create --help', 'gh cs ls --help',
     'gh repo autolink list --help', 'gh codespace ports forward -h', 'gh ext list --help', 'gh api --help', 'gh pr co -h',
     // gh's hidden root commands, built in: gh help prints their help.
-    'gh help actions', 'gh help accessibility', 'gh help a11y', 'gh help credits', 'gh help version'];
+    'gh help actions', 'gh help accessibility', 'gh help a11y', 'gh help credits', 'gh help version', 'gh help help'];
   for (const who of ['architect', 'test-writer', 'implementor', 'Explore']) {
     for (const command of shapes) allowed(ask(who, command), `${who}: ${command}`);
   }

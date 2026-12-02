@@ -65,10 +65,10 @@ const TREE = {
   variable: 'delete|remove get list|ls set',
   workflow: 'disable enable list|ls run view',
 };
-// gh help's topics, which are commands of their own, and gh's hidden root commands (version,
-// accessibility and its alias a11y, actions, credits): with TREE's keys, every root command in
-// gh 2.89's root.go. `gh help` on any of them prints help and runs nothing.
-const HELP_TOPICS = ['environment', 'exit-codes', 'formatting', 'mintty', 'reference', 'version', 'accessibility', 'a11y', 'actions', 'credits'];
+// gh help's topics, which are commands of their own, gh's hidden root commands (version,
+// accessibility and its alias a11y, actions, credits) and cobra's own help command: with TREE's
+// keys, every root command in gh 2.89. `gh help` on any of them prints help and runs nothing.
+const HELP_TOPICS = ['environment', 'exit-codes', 'formatting', 'mintty', 'reference', 'version', 'accessibility', 'a11y', 'actions', 'credits', 'help'];
 // Where -h is a value (a hostname, a host, a homepage), not help.
 const H_TAKES_VALUE = new Set(['auth login', 'auth logout', 'auth refresh', 'auth setup-git',
   'auth status', 'auth switch', 'auth token', 'config get', 'config list', 'config set',

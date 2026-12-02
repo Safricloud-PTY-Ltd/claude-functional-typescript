@@ -50,7 +50,9 @@ test('every path in the tree is one gh 2.89.0 has', { skip: !is289 && `gh is ${v
 // them prints help, so each must pass.
 test('gh help takes every root command gh 2.89 has, the hidden ones included', () => {
   const roots = [...Object.keys(TREE).filter((k) => !k.includes(' ')).flatMap((k) => k.split('|')), ...HELP_TOPICS];
-  for (const name of ['version', 'accessibility', 'a11y', 'actions', 'credits']) assert.ok(roots.includes(name), name);
+  // Named here, not read from the allowlist, so a name dropped from it fails: cobra's own help
+  // command is one of them (`gh help help`).
+  for (const name of ['version', 'accessibility', 'a11y', 'actions', 'credits', 'help']) assert.equal(ghRefusal(['help', name]), null, `gh help ${name}`);
   for (const name of roots) assert.equal(ghRefusal(['help', name]), null, `gh help ${name}`);
 });
 
