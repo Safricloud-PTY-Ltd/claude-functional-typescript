@@ -302,9 +302,10 @@ const FAKE_CODEX = [
   "const argv = process.argv.slice(2);",
   "fs.writeFileSync(process.env.FAKE_ARGV, JSON.stringify(argv));",
   "fs.writeFileSync(process.env.FAKE_STDIN, fs.readFileSync(0, 'utf8'));",
+  "fs.writeSync(1, JSON.stringify({ type: 'thread.started', thread_id: 't1' }) + '\\n');",
+  "if (process.env.FAKE_EXTRA_EVENTS) fs.writeSync(1, fs.readFileSync(process.env.FAKE_EXTRA_EVENTS));",
   "if (process.env.FAKE_DELAY_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_DELAY_MS));",
   "fs.writeFileSync(argv[argv.indexOf('-o') + 1], 'I-billing-2.1: done');",
-  "process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 't1' }) + '\\n');",
 ].join('\n');
 
 function fakeRun(t, meta) {
@@ -563,6 +564,8 @@ const spawnWait = (args, env) => {
   const { spawn } = require('node:child_process');
   const child = spawn(process.execPath, [SCRIPT, 'wait', ...args], { env: cliEnv(env) });
   const result = { out: '' };
+  // Decoded as a stream, so a character split across two chunks arrives whole.
+  child.stdout.setEncoding('utf8');
   child.stdout.on('data', (d) => { result.out += d; });
   result.exited = new Promise((resolve) => child.on('exit', resolve));
   result.child = child;
@@ -641,6 +644,88 @@ test('a death recorded for the current turn is final, even when its pid is alive
   assert.ok(w.stdout.includes(line), w.stdout);
   const r = cli(['resume', run, file('answer.md', 'go on')], env);
   assert.equal(r.status, 0, r.stderr);
+});
+
+// ---- round 9 ----
+
+const backdate = (p) => { const old = new Date(Date.now() - 3600 * 1000); fs.utimesSync(p, old, old); };
+
+test('a turn whose previous one ended long ago is not late while a resume holds the lock; with no lock and an old directory it is', (t) => {
+  const grace = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '2' };
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
+  backdate(path.join(run, 'exit-0'));
+  fs.writeFileSync(path.join(run, 'lock'), String(process.pid));
+  backdate(run);
+  const held = cli(['wait', run, '1', '1'], { ...env, ...grace });
+  assert.equal(held.status, 3, held.stdout);
+  fs.rmSync(path.join(run, 'lock'));
+  backdate(run);
+  const abandoned = cli(['wait', run, '1', '1'], { ...env, ...grace });
+  assert.equal(abandoned.status, 5, abandoned.stdout);
+});
+
+test('an exited worker its parent has not reaped (a zombie) counts as gone', { skip: process.platform !== 'linux' && 'zombies are read from /proc on Linux' }, async (t) => {
+  const { spawn } = require('node:child_process');
+  // The shell starts a short sleep, prints its pid, then becomes a long sleep that never reaps it.
+  const parent = spawn('sh', ['-c', 'sleep 0.2 & echo $!; exec sleep 10']);
+  t.after(() => parent.kill('SIGKILL'));
+  const zombie = await new Promise((resolve) => parent.stdout.once('data', (d) => resolve(Number(String(d).trim()))));
+  await sleepMs(800);
+  const stat = fs.readFileSync(`/proc/${zombie}/stat`, 'utf8');
+  assert.equal(stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3), 'Z', 'the probe made no zombie');
+  const audit = [{ turn: 0, lines: [] }];
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', turns: 1, pid: deadPid(), workerPid: zombie, audit });
+  fs.rmSync(path.join(run, 'exit-1'));
+  fs.writeFileSync(path.join(run, 'before-1.json'), '{}');
+  const w = cli(['wait', run, '3', '1'], env);
+  assert.equal(w.status, 4, w.stdout);
+});
+
+test("a turn's events stream to disk as they arrive, and are read back in bounded chunks", async (t) => {
+  const { dir, file, env } = fakeRun(t);
+  const out = path.join(dir, 'streamed');
+  const error = 'quota exceeded';
+  const extra = [
+    JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'x'.repeat(600) } }),
+    JSON.stringify({ type: 'item.completed', item: { type: 'error', message: error } }),
+  ].join('\n') + '\n';
+  const { spawn } = require('node:child_process');
+  const wrapper = spawn(process.execPath, [SCRIPT, 'start', 'implementor', 'billing', file('brief.md', 'Brief I-billing-2.1'), file('allowed.txt', A), out], {
+    env: cliEnv({ ...env, FAKE_DELAY_MS: '3000', FAKE_EXTRA_EVENTS: file('extra.jsonl', extra), CODEX_SUBAGENT_READ_CHUNK: '16', CODEX_SUBAGENT_LINE_CAP: '100' }),
+    stdio: 'ignore',
+  });
+  const exited = new Promise((resolve) => wrapper.on('exit', resolve));
+  const part = path.join(out, 'events-0.jsonl.part');
+  let seen = '';
+  for (let i = 0; i < 25 && !seen.includes(error); i += 1) {
+    await sleepMs(100);
+    try { seen = fs.readFileSync(part, 'utf8'); } catch { /* not yet */ }
+  }
+  assert.ok(seen.includes(error), 'the events were not on disk while the worker ran');
+  assert.equal(await exited, 0);
+  assert.equal(readRun(out, 'events-0.jsonl'), `${JSON.stringify({ type: 'thread.started', thread_id: 't1' })}\n${extra}`);
+  assert.equal(fs.readdirSync(out).some((f) => f.endsWith('.part')), false);
+  const report = readRun(out, 'report-0.md');
+  assert.match(report, /^Thread: t1$/m);
+  assert.ok(report.includes(`## Codex errors\n- ${error}`), report);
+});
+
+// A non-zero exit after a long report: on a POSIX pipe whose reader is slow, process.exit() kept
+// 65,536 of 8,388,616 bytes (measured in node:24-alpine); process.exitCode kept all of them.
+test('a long report reaches a slow reader whole on every exit code: wait sets its exit code and returns', async (t) => {
+  const lines = Array.from({ length: 100000 }, (_, i) => `- CHECK   modified packages/app/src/file${i}.ts — a long file check`);
+  const audit = [{ turn: 0, lines: [] }, { turn: 1, lines, died: true }];
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', turns: 1, pid: deadPid(), audit });
+  fs.rmSync(path.join(run, 'exit-1'));
+  fs.writeFileSync(path.join(run, 'before-1.json'), '{}');
+  const w = spawnWait([run, '5', '1'], env);
+  w.child.stdout.pause();
+  await sleepMs(1500);
+  w.child.stdout.resume();
+  assert.equal(await w.exited, 4);
+  const report = readRun(run, 'report-1.md');
+  assert.ok(report.length > 1000000);
+  assert.ok(w.out.trimEnd().endsWith(report.trimEnd()), `the report was cut short after ${w.out.length} characters`);
 });
 
 test('the publish grace is counted from disk, so short waits cross it as one long one would', async (t) => {

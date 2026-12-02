@@ -32,6 +32,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn, execFileSync } = require('node:child_process');
+const { StringDecoder } = require('node:string_decoder');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 // Per-role model, effort and speed from .claude/settings.json `env` (CLAUDE.md, Models).
@@ -163,7 +164,8 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
 // What a reader of turn n sees (wait's turnState):
 //   no meta.json, or meta.json on turn < n   pending: not published yet. Published within the
 //                                             grace (120 s, counted from the run directory's
-//                                             mtime for turn 0, from turn n-1's end for turn n),
+//                                             mtime, which a start or resume moves; never late
+//                                             while a live process holds the lock),
 //                                             or wait exits 5: its start or resume refused or
 //                                             crashed
 //   meta.json on n, exit-<n>                  done; the reports were written before exit-<n>
@@ -185,54 +187,101 @@ function run(outdir, mode, codexJs) {
   const n = mode === 'resume' ? meta.turns : 0;
   const prompt = mode === 'resume' ? read(path.join(outdir, `message-${n}.md`)) : read(path.join(outdir, 'prompt.md'));
   const last = path.join(outdir, `last-${n}.md`);
+  // Each chunk goes to a .part file as it arrives, so nothing of either stream is held in memory
+  // (a stream past V8's string limit would otherwise throw after a good run); renamed on publish.
+  const eventsFile = path.join(outdir, `events-${n}.jsonl`);
+  const stderrFile = path.join(outdir, `stderr-${n}.log`);
+  const eventsFd = fs.openSync(`${eventsFile}.part`, 'w');
+  const stderrFd = fs.openSync(`${stderrFile}.part`, 'w');
   const child = spawn(process.execPath, codexArgv(codexJs, meta, last, mode), { cwd: ROOT });
   withLock(outdir, () => saveMeta(outdir, { ...JSON.parse(read(path.join(outdir, 'meta.json'))), workerPid: child.pid }));
-  const out = [];
-  const err = [];
-  let failure = '';
   let finished = false;
-  child.stdout.on('data', (d) => out.push(d));
-  child.stderr.on('data', (d) => err.push(d));
+  child.stdout.on('data', (d) => { if (!finished) fs.writeSync(eventsFd, d); });
+  child.stderr.on('data', (d) => { if (!finished) fs.writeSync(stderrFd, d); });
   child.stdin.on('error', () => { /* the worker stopped reading; its exit says why */ });
   child.stdin.end(prompt);
-  const finish = (status) => {
+  const finish = (status, failure) => {
     if (finished) return;
     finished = true;
-    publishTurn(outdir, n, status, Buffer.concat(out).toString('utf8'), Buffer.concat(err).toString('utf8') + failure);
+    if (failure) fs.writeSync(stderrFd, `\n${failure}`);
+    fs.closeSync(eventsFd);
+    fs.closeSync(stderrFd);
+    moveInto(`${eventsFile}.part`, eventsFile);
+    moveInto(`${stderrFile}.part`, stderrFile);
+    publishTurn(outdir, n, status);
   };
-  child.on('error', (e) => { failure = `\n${e}`; finish(null); });
+  child.on('error', (e) => finish(null, String(e)));
   child.on('close', (status) => finish(status));
 }
 
-// The end of a turn whose worker exited: events and stderr, then under the lock meta.json, both
-// reports, and exit-<n> last.
-function publishTurn(outdir, n, status, stdout, stderr) {
-  writeAtomic(path.join(outdir, `events-${n}.jsonl`), stdout);
-  writeAtomic(path.join(outdir, `stderr-${n}.log`), stderr);
-  const r = { status };
+// The end of a turn whose worker exited and whose events and stderr are in place: under the lock,
+// meta.json, both reports, and exit-<n> last.
+function publishTurn(outdir, n, status) {
+  const scan = scanEvents(fileLines(path.join(outdir, `events-${n}.jsonl`)));
   withLock(outdir, () => {
     const current = JSON.parse(read(path.join(outdir, 'meta.json')));
     const done = {
       ...current,
-      threadId: current.threadId || threadIdFrom(stdout),
+      threadId: current.threadId || scan.threadId,
       // Each turn's file check is kept, so a resume's report still shows what earlier turns did.
       audit: [...(current.audit || []).filter((t) => t.turn !== n), { turn: n, lines: checkTurn(outdir, current, n) }],
     };
     saveMeta(outdir, done);
-    publish(outdir, done, n, r.status, stdout);
-    writeAtomic(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
+    publish(outdir, done, n, status, scan.errors);
+    writeAtomic(path.join(outdir, `exit-${n}`), String(status ?? 1));
   });
 }
 
-// The Codex thread id in a turn's --json events, or undefined. run() and recovery share it: a
-// turn that died after saving its events but before meta.json still has a thread to resume.
-function threadIdFrom(events) {
-  for (const line of events.split('\n')) {
+// What the report needs from a turn's --json events, read one line at a time: the Codex thread id
+// (run() and recovery share it: a turn that died after its events but before meta.json still has
+// a thread to resume), and every error Codex reported, once each with a count. A speed the model
+// doesn't advertise arrives as such an error (Codex drops it from the request and still exits 0).
+function scanEvents(lines) {
+  let threadId;
+  const counts = new Map();
+  for (const line of lines) {
     let e;
     try { e = JSON.parse(line); } catch { continue; }
-    if (e && (e.type === 'thread.started' || e.thread_id)) return e.thread_id || e.id;
+    if (!e || typeof e !== 'object') continue;
+    if (!threadId && (e.type === 'thread.started' || e.thread_id)) threadId = e.thread_id || e.id;
+    const message = e.type === 'error' ? e.message
+      : e.type === 'item.completed' && e.item?.type === 'error' ? e.item.message
+      : e.type === 'turn.failed' ? e.error?.message : undefined;
+    if (typeof message !== 'string') continue;
+    const text = message.replace(/\s+/g, ' ').trim().slice(0, 400);
+    counts.set(text, (counts.get(text) || 0) + 1);
   }
-  return undefined;
+  return { threadId, errors: [...counts].map(([text, count]) => (count > 1 ? `${text} (×${count})` : text)) };
+}
+const codexErrors = (stdout) => scanEvents(stdout.split('\n')).errors;
+
+// A file's lines, read in chunks of CODEX_SUBAGENT_READ_CHUNK bytes (1 MiB): no more than a chunk
+// and one line is held at a time, and a line longer than CODEX_SUBAGENT_LINE_CAP characters
+// (16 Mi; no event the report needs is that long) is skipped. The variables exist for the tests.
+function* fileLines(file) {
+  const size = Number(process.env.CODEX_SUBAGENT_READ_CHUNK || 1 << 20);
+  const cap = Number(process.env.CODEX_SUBAGENT_LINE_CAP || 1 << 24);
+  const fd = fs.openSync(file, 'r');
+  const decoder = new StringDecoder('utf8');
+  const buffer = Buffer.alloc(size);
+  let rest = '';
+  let skipping = false;
+  try {
+    for (;;) {
+      const got = fs.readSync(fd, buffer, 0, size, null);
+      const parts = (rest + (got > 0 ? decoder.write(buffer.subarray(0, got)) : decoder.end())).split('\n');
+      rest = parts.pop();
+      for (const line of parts) {
+        if (skipping) skipping = false;
+        else yield line;
+      }
+      if (rest.length > cap) { rest = ''; skipping = true; }
+      if (got === 0) break;
+    }
+    if (!skipping && rest) yield rest;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -278,8 +327,11 @@ function withLock(outdir, fn) {
 function writeAtomic(file, text) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, text);
+  moveInto(tmp, file);
+}
+function moveInto(from, file) {
   for (let attempt = 0; ; attempt += 1) {
-    try { fs.renameSync(tmp, file); return; } catch (e) {
+    try { fs.renameSync(from, file); return; } catch (e) {
       if (attempt >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
       sleep(20);
     }
@@ -289,8 +341,8 @@ const saveMeta = (outdir, meta) => writeAtomic(path.join(outdir, 'meta.json'), J
 
 // Writes turn n's report to report-<n>.md and report.md, from meta and the run directory alone, so
 // writing it again gives the same text. Returns it.
-function publish(outdir, meta, n, status, stdout) {
-  const text = report(outdir, meta, n, status, stdout);
+function publish(outdir, meta, n, status, errors) {
+  const text = report(outdir, meta, n, status, errors);
   writeAtomic(path.join(outdir, `report-${n}.md`), text);
   writeAtomic(path.join(outdir, 'report.md'), text);
   return text;
@@ -365,23 +417,6 @@ function fileLine({ file, kind, allowed, refusal, owners, siblingBriefId, workst
   return `- CHECK   ${kind} ${file} — ${why}`;
 }
 
-// Every error Codex reported in a run's --json events, once each with a count. A speed the model
-// doesn't advertise arrives here (Codex drops it from the request and still exits 0).
-function codexErrors(stdout) {
-  const counts = new Map();
-  for (const line of stdout.split('\n')) {
-    let e;
-    try { e = JSON.parse(line); } catch { continue; }
-    const message = e?.type === 'error' ? e.message
-      : e?.type === 'item.completed' && e.item?.type === 'error' ? e.item.message
-      : e?.type === 'turn.failed' ? e.error?.message : undefined;
-    if (typeof message !== 'string') continue;
-    const text = message.replace(/\s+/g, ' ').trim().slice(0, 400);
-    counts.set(text, (counts.get(text) || 0) + 1);
-  }
-  return [...counts].map(([text, count]) => (count > 1 ? `${text} (×${count})` : text));
-}
-
 // The file check for one turn: every file whose hash differs between the turn's baseline snapshot
 // and `after`, one line each. `holders(file)` names the territories holding a file; `siblings` are
 // the concurrent briefs' metas.
@@ -426,12 +461,12 @@ const keptHeading = (t) => (t.died
 // The heading for turn n's own check, which says what its baseline was (see baseline()).
 const ownHeading = (n) => (n === 0 ? '## Files changed since the brief started' : `## Files changed in turn ${n}, since the resume handoff`);
 
-function report(outdir, meta, n, status, stdout) {
+// `errors` is what scanEvents found in the turn's events.
+function report(outdir, meta, n, status, errors) {
   const audit = meta.audit || [];
   const own = audit.find((t) => t.turn === n);
   const lines = own?.lines || [];
   const earlier = audit.filter((t) => t.turn < n).toSorted((p, q) => p.turn - q.turn);
-  const errors = codexErrors(stdout);
   const tierDropped = errors.some((e) => /service tier .* will be omitted/i.test(e));
   const speed = meta.tier ? `, ${meta.tier}${tierDropped ? ' (dropped by Codex; see errors)' : ''}` : '';
   const lastFile = path.join(outdir, `last-${n}.md`);
@@ -463,7 +498,17 @@ function launch(outdir, mode, codexJs) {
 
 const codexOrDie = () => findCodexJs() || die('codex CLI not found (npm i -g @openai/codex, or set CODEX_JS to its bin/codex.js)');
 
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// Whether a process lives. On Linux an exited child its parent hasn't reaped (state Z, or X while
+// being reaped) still answers signal 0, so /proc/<pid>/stat is read there: such a pid is gone.
+const alive = (pid) => {
+  try { process.kill(pid, 0); } catch { return false; }
+  if (process.platform !== 'linux') return true;
+  try {
+    const stat = read(`/proc/${pid}/stat`);
+    const state = stat.charAt(stat.lastIndexOf(')') + 2);
+    return state !== 'Z' && state !== 'X';
+  } catch { return true; }
+};
 
 // The run's state on disk. The pid is read before the exit file: run() writes exit-<n> before its
 // process ends, so a gone pid with no exit file is a turn that died.
@@ -501,13 +546,14 @@ function refuseOldRun(meta) {
 // Called under the run lock with a meta.json just read.
 function recordDeath(outdir, meta) {
   const n = meta.turns;
-  const eventsFile = path.join(outdir, `events-${n}.jsonl`);
-  const events = fs.existsSync(eventsFile) ? read(eventsFile) : '';
+  // The turn's events: published if run() got that far, else the .part it was streaming into.
+  const eventsFile = [`events-${n}.jsonl`, `events-${n}.jsonl.part`].map((f) => path.join(outdir, f)).find((f) => fs.existsSync(f));
+  const scan = eventsFile ? scanEvents(fileLines(eventsFile)) : { threadId: undefined, errors: [] };
   const prior = meta.audit.find((t) => t.turn === n);
   const withCheck = prior?.died ? meta : withDeadTurn(meta, prior ? prior.lines : checkTurn(outdir, meta, n));
-  const next = { ...withCheck, threadId: withCheck.threadId || threadIdFrom(events) };
+  const next = { ...withCheck, threadId: withCheck.threadId || scan.threadId };
   if (JSON.stringify(next) !== JSON.stringify(meta)) saveMeta(outdir, next);
-  publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, events);
+  publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, scan.errors);
   return next;
 }
 
@@ -540,30 +586,43 @@ function reportFor(outdir, n) {
 // snapshot and handoff. The environment variable exists for the tests.
 const publishGraceMs = () => 1000 * Number(process.env.CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS || 120);
 
-// When an unpublished turn n's grace runs out, from what is on disk, so a series of short waits
-// reaches it as one long one would. Turn 0: the claimed run directory's mtime (the waiter's own
-// start if not even that exists: its start refused before claiming). Turn n: when turn n-1 ended
-// (its exit file, or the report a recorded death wrote); while turn n-1 hasn't ended, no grace.
-function graceEnd(outdir, n, started) {
-  const mtime = (p) => { try { return fs.statSync(p).mtimeMs; } catch { return undefined; } };
-  if (n === 0) return (mtime(outdir) ?? started) + publishGraceMs();
-  const ended = [mtime(path.join(outdir, `exit-${n - 1}`)), mtime(path.join(outdir, `report-${n - 1}.md`))].filter((t) => t !== undefined);
-  return ended.length ? Math.max(...ended) + publishGraceMs() : Infinity;
+// When an unpublished turn's grace runs out, from what is on disk, so a series of short waits
+// reaches it as one long one would. It counts from the run directory's mtime, which moves when a
+// start or resume adds a file there (the lock, a handoff file) and never when a wait only looks;
+// from the waiter's own start if the directory doesn't exist (its start refused before claiming
+// it, and that start's own Bash task says why). While turn n-1 is still running, there is no grace.
+function graceEnd(outdir, { n, meta }, started) {
+  const previousRunning = n > 0 && meta && meta.turns === n - 1
+    && !fs.existsSync(path.join(outdir, `exit-${n - 1}`)) && !meta.audit.some((t) => t.turn === n - 1 && t.died);
+  if (previousRunning) return Infinity;
+  let anchor;
+  try { anchor = fs.statSync(outdir).mtimeMs; } catch { anchor = started; }
+  return anchor + publishGraceMs();
 }
+
+// Whether a live process holds the run lock: a start or resume is at work, so nothing is late.
+const lockLive = (outdir) => {
+  try { const pid = Number(read(path.join(outdir, 'lock'))); return pid > 0 && alive(pid); } catch { return false; }
+};
 
 // Exit codes: 0 the turn is done (its report printed); 2 refused (a run from the wrapper before
 // this version, a lock left by a process that died, to be deleted by hand, or a lock held for a
 // minute by another driver); 3 still running, or not published yet and within the grace; 4 it
 // died (its kept file check printed); 5 not published within the grace; 6 it ended but no report
-// for it exists.
+// for it exists. Each sets process.exitCode and returns: process.exit() can cut a long report short
+// on a POSIX pipe (measured: 65,536 of 8,388,616 bytes reached a slow reader).
 function wait(outdir, seconds, want) {
   const started = Date.now();
   const deadline = started + seconds * 1000;
-  const late = (state) => state.status === 'pending' && Date.now() >= graceEnd(outdir, state.n, started);
+  // Late only from the second look on: a resume started just before this wait has had a second to
+  // take its lock, which marks the directory.
+  let looks = 1;
+  const late = (state) => looks >= 2 && state.status === 'pending' && !lockLive(outdir) && Date.now() >= graceEnd(outdir, state, started);
   let state = turnState(outdir, want);
   while (Date.now() < deadline && (state.status === 'running' || (state.status === 'pending' && !late(state)))) {
     sleep(1000);
     state = turnState(outdir, want);
+    looks += 1;
   }
   // A death is recorded under the run lock, with the turn re-read there: the turn may have been
   // recorded and moved on by a resume while this wait was looking.
@@ -582,14 +641,16 @@ function wait(outdir, seconds, want) {
     process.stdout.write(over
       ? `${id}: turn ${n} was not published within ${publishGraceMs() / 1000} s (${where}): its start or resume refused or crashed before publishing it, or none was run. Read that Bash task's output.\n`
       : `${id}: turn ${n} hasn't started yet (${where}); call wait again\n`);
-    process.exit(over ? 5 : 3);
+    process.exitCode = over ? 5 : 3;
+    return;
   }
-  if (state.status === 'running') { process.stdout.write(`${id}: still running (turn ${n})\n`); process.exit(3); }
+  if (state.status === 'running') { process.stdout.write(`${id}: still running (turn ${n})\n`); process.exitCode = 3; return; }
   const text = reportFor(outdir, n);
-  if (text === undefined) { process.stdout.write(`${id}: turn ${n} ended, but no report exists for turn ${n}\n`); process.exit(6); }
+  if (text === undefined) { process.stdout.write(`${id}: turn ${n} ended, but no report exists for turn ${n}\n`); process.exitCode = 6; return; }
   if (state.status === 'died') {
-    process.stdout.write(`${id}: died (turn ${n}; its process was gone with no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n${text}\n`);
-    process.exit(4);
+    process.stdout.write(`${id}: died (turn ${n}; its processes were gone with no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n${text}\n`);
+    process.exitCode = 4;
+    return;
   }
   process.stdout.write(text + '\n');
 }
@@ -647,14 +708,16 @@ if (cmd === '--required') {
   const [outdir, messageFile, addedFile] = a;
   if (!outdir || !messageFile) die('usage: resume <outdir> <message.md> [added.txt]');
   if (!fs.existsSync(path.join(outdir, 'meta.json'))) die(`${outdir} holds no meta.json. If the directory exists, its start was stopped before publishing the brief: start a fresh directory. If not, no brief was started there`);
-  refuseOldRun(JSON.parse(read(path.join(outdir, 'meta.json'))));
-  const message = read(messageFile);
-  const added = addedFile ? parseList(read(addedFile)) : [];
-  const codexJs = codexOrDie();
-  // The handoff, under the run lock with the turn re-read there (a wait may be recording the
-  // same death). meta.json goes last: until it does, the previous turn is still the current one,
-  // and a resume run again redoes the handoff files.
+  // The whole handoff runs under the run lock, taken first so that a wait looking now sees a resume
+  // at work (the lock, and the directory's mtime, which it moves), with the turn re-read inside.
+  // meta.json goes last: until it does, the previous turn is still the current one, and a resume
+  // run again redoes the handoff files.
+  let codexJs;
   const meta = withLock(outdir, () => {
+    refuseOldRun(JSON.parse(read(path.join(outdir, 'meta.json'))));
+    const message = read(messageFile);
+    const added = addedFile ? parseList(read(addedFile)) : [];
+    codexJs = codexOrDie();
     const { meta: saved, done, died } = runState(outdir);
     if (!done && !died) die(`${saved.briefId} is still running`);
     checkConfig(saved);
