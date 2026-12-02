@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-      - name: node --test over every tracked *.test.cjs and *.test.mjs under .claude/ and bin/
+      - name: node --test over every tracked *.test.cjs and *.test.mjs under .claude/, bin/ and .github/
         run: node .github/scripts/run-tests.mjs
         env:
           # Every runner image ships Chrome, so the design-preview render tests must render

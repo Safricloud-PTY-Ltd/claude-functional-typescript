@@ -1,9 +1,9 @@
-// Runs node's test runner over every tracked *.test.cjs and *.test.mjs under .claude/ and bin/.
-// Found through the git index, so a new test file joins without a workflow edit, and nothing
-// under node_modules or a scratch copy is ever picked up. Fails when it finds no test file.
+// Runs node's test runner over every tracked *.test.cjs and *.test.mjs under .claude/, bin/ and
+// .github/. Found through the git index, so a new test file joins without a workflow edit, and
+// nothing under node_modules or a scratch copy is ever picked up. Fails when it finds no test file.
 //   node .github/scripts/run-tests.mjs
-// Run from the checkout, from the shell whose `bash` the hooks use (Git Bash on Windows): two of
-// the suites spawn `bash`.
+// Run from the checkout, from the shell whose `bash` the hooks use (Git Bash on Windows): several
+// of the suites spawn `bash`.
 import { execFileSync, spawnSync } from 'node:child_process';
 
 const PATTERNS = [
