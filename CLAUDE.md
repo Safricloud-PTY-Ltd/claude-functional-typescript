@@ -33,18 +33,26 @@ drizzle), and the default branch.>
   request. Turning it on tracks efforts from then on: an open issue joins the board when
   an effort adopts it or the owner adds it. `no`: no board, and none of that runs; issues are still created and labelled.
 - **Models:** model, effort and speed per role, set in `.claude/settings.json` `env` (a
-  machine overrides them in `settings.local.json`; restart Claude Code after changing
-  them). Effort is any level the model offers; Codex rejects an unknown one itself.
-  Speed is Codex's `service_tier`: `default`, `fast` or `ultrafast` (all three accepted by
-  codex-cli 0.155.1 on gpt-6-astra, 2026-10-28; Codex takes an unknown value silently, so
-  the scripts refuse anything else); empty leaves it to `~/.codex/config.toml`.
+  machine overrides them in `settings.local.json`; Claude Code reloads the file on save, so
+  a change reaches the running session, measured on 2.1.322; a sub-agent already running
+  was not measured). Effort is any level the model offers (`codex debug models` lists them; the 6.2
+  models offer `low` to `ultra`); Codex rejects an unknown one itself.
+  Speed is Codex's `service_tier`: `default`, `fast`, `priority` or `ultrafast`. On codex-cli
+  0.171.0 with the 6.2 models (2026-12-02) they streamed 50, 72, 72 and 280 to 400 output
+  tokens a second; `fast` is Codex's alias for `priority`. Codex only warns about an unknown
+  value, drops it from the request and exits 0, so the scripts refuse anything else; empty
+  leaves it to `~/.codex/config.toml`.
   - PR reviewer, codex: `CODEX_REVIEW_MODEL`, `_EFFORT`, `_TIER`
   - PR reviewer, claude: `CLAUDE_REVIEW_MODEL`, `_EFFORT`
   - Test-writer and implementor on Codex: `CODEX_TEST_WRITER_*`, `CODEX_IMPLEMENTOR_*`; a
     brief's own effort argument overrides `_EFFORT` for that brief
   - Codex models allowed at all: `CODEX_ALLOWED_MODELS`, comma-separated; the review and
-    sub-agent scripts refuse any other. `gpt-6.1-sol` returned 400 here under a
-    ChatGPT-account login (2026-10-28); it works under other auth.
+    sub-agent scripts refuse any other. Under a ChatGPT-account login, `gpt-6.2-astra` (at
+    `low` and `ultra`) and `gpt-6.2-sol` (at `low`) answered (2026-12-02); `gpt-6.1-sol`
+    returned 400 (2026-10-28) and works under other auth.
+  - Every Codex run the scripts start passes `-c features.multi_agent_v2=true`, so it may
+    spawn its own Codex sub-agents. On 0.171.0 the 6.x models have those tools with the
+    feature on or off; the flag keeps them if a later CLI gates on it.
   - Every Claude sub-agent: `CLAUDE_CODE_SUBAGENT_MODEL`
 
 PRs open as drafts and stay drafts until the review loop is done; CI skips drafts, so it
@@ -57,7 +65,7 @@ questions, and the pick between its three designs.
 ## Commands
 
 - Install: `pnpm install`
-- Check (format + lint + typecheck + unit + dependency rules + dead code): `pnpm check`
+- Check (format + lint + typecheck + unit + dependency rules + dead code + no stubs left): `pnpm check`
 - Coverage (the normal and slow test suites, with thresholds; CI runs it after the check):
   `pnpm coverage`
 - Slow tests (`*.slow.test.ts(x)`: they wait on the real clock or need a raised timeout; CI
@@ -86,8 +94,9 @@ Six agents, defined in `.claude/agents/`:
   code, hosting or architecture decision).
 - **designer** works before the plan on any ask that adds or reshapes something a user
   sees. It asks questions that narrow the direction, publishes three options as shareable
-  Artifact pages, and writes up the one the owner picks as a spec. It writes only in the
-  effort's `design/` folder, never product code. The main session spawns it and carries its
+  Artifact pages, each looked at rendered (the `design-preview` skill) before its link goes
+  out, and writes up the one the owner picks as a spec. It writes only in the effort's
+  `design/` folder, never product code, and its shell runs only the render script. The main session spawns it and carries its
   questions and the pick to the owner; `claude --agent designer` runs one alone.
 - **architect** owns the shape of the code in its workstream: it restates the ask,
   reviews, plans, writes every contract, dispatches the other two a phase at a time,
@@ -101,8 +110,11 @@ Each agent's full workflow lives in its agent file. Everyone works in this check
 effort's branch; there are no worktrees. Parallel agents never share a file. Sub-agents
 edit; architects commit their own files; the git manager does the rest of git. Hooks in
 `.claude/hooks/` enforce who may write which files (territories included), limit each
-sub-agent's git and gh to what its role allows, and run typecheck, lint, and the edited
-file's own tests after every edit.
+sub-agent's git and gh to what its role allows, hold the designer's shell to the render
+script and the test-writer's and implementor's to an allowlist of read and check commands,
+refuse PowerShell to every sub-agent, and run typecheck, lint, and the edited file's own
+tests after every edit. They fence the tools, not the code a test runs: a test can still
+write files, which the commit audit catches.
 
 **Loop speed.** A sub-agent run takes minutes and its own validation takes seconds, so the
 loop's time goes on runs waiting for each other, not on tests. Briefs within a phase run

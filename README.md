@@ -3,7 +3,7 @@
 A scaffold for building functional TypeScript with Claude Code, delivered by one command.
 
 It is not a library and not an application. It is the harness — six agents, a set of write
-and git guards, and four skills — that turns Claude Code into a team that writes contracts first,
+and git guards, and five skills — that turns Claude Code into a team that writes contracts first,
 tests second, and implementations last, in a codebase where failures are values and I/O is
 kept at the edge.
 
@@ -33,6 +33,10 @@ Re-running is safe: existing files are kept, and the report tells you how many w
 Pass `--force` to pull in a newer version of the harness. It only ever touches the paths it
 installed, so your `packages/` is never at risk — but note that `CLAUDE.md` is one of those paths,
 and `--force` will overwrite the project description you filled in. Commit before you use it.
+A re-run without `--force` only adds files that are new, so it never upgrades the guards: the
+old `git-policy.cjs`, `guard-*.sh` and `settings.json` stay, and with them the old rules (for
+example, no PowerShell fence and no matcher for it). Take guard changes with `--force`, then
+restore your `CLAUDE.md` settings and description from git.
 
 Requires **Node 24+**. The command has no dependencies and no build step, so it runs in a
 few seconds.
@@ -50,6 +54,7 @@ CLAUDE.md                     your project's instructions to Claude — fill in 
     project-scaffold/         the toolchain, plus the configs it installs, in assets/
     pr-review/                Codex or Claude pull-request review on request, and the script that asks
     codex-subagents/          test-writers and implementors on Codex (GPT) instead of Claude, with a file check
+    design-preview/           renders a page in headless Chrome so the designer looks before the owner does
 ```
 
 Nothing else is copied. The scaffold's own working files — this README, `bin/`,
@@ -152,10 +157,11 @@ project. Two things follow from that:
   (and this repo's) says `"type": "module"`; as a `.js` file it would load as ESM, `require`
   would be undefined, and every guard would fail closed, blocking all git and all sub-agent
   writes.
-- **The hooks, the Codex runner and the asset vitest configs have tests, run with node's own
-  runner**: `node --test .claude/hooks/*.test.cjs .claude/skills/*/*.test.cjs`. Two of them
-  spawn `bash`, so run them from the shell the hooks use. On Windows that is Git Bash: from
-  PowerShell, `bash` can resolve to WSL's.
+- **The hooks, the Codex and review scripts, the render script, the bootstrap and the asset
+  configs have tests, run with node's own runner**: `node .github/scripts/run-tests.mjs` runs
+  every tracked `*.test.cjs`/`*.test.mjs` under `.claude/`, `bin/` and `.github/`. Several spawn `bash`, so
+  run them from the shell the hooks use. On Windows that is Git Bash: from PowerShell, `bash`
+  can resolve to WSL's. CI (`.github/workflows/ci.yml`) runs them on Linux, macOS and Windows.
 
 To test a change to the command before it is on `main`, install from the branch:
 
@@ -172,6 +178,8 @@ committed content, shared with the team.
 Early and moving. The harness and the standards are in use. A fresh bootstrap on Windows (a
 downstream project, 2026-10-28) found six defects in the toolchain in
 `project-scaffold/assets/` (issue #14). The fixed assets, copied into a separate scratch
-Windows project, then passed `pnpm check` and coverage. Other platforms, and Stryker, haven't
-been checked against these assets. Open work is tracked in
+Windows project, then passed `pnpm check` and coverage. CI now builds a project from these
+assets on Linux, macOS and Windows whenever they change and weekly
+(`.github/workflows/scaffold.yml`): its first commit through lefthook, `pnpm check` and
+coverage. Stryker is still run by hand. Open work is tracked in
 [issues](https://github.com/Safricloud-PTY-Ltd/claude-functional-typescript/issues).

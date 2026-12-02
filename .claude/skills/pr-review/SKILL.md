@@ -16,8 +16,9 @@ requests both at the same time, never one after the other. GitHub Copilot isn't 
 | `claude` | The model and effort in CLAUDE.md **Models** (`CLAUDE_REVIEW_*`), via Claude Code headless | By request, as below; with `codex` alone configured, also the fallback when Codex can't run. |
 
 The values live in `.claude/settings.json` `env`; `request-review.sh` reads them and refuses a
-Codex model outside `CODEX_ALLOWED_MODELS` or a speed other than `default`, `fast`, `ultrafast`.
-The CLI flags themselves were measured on 2026-10-28 (codex-cli 0.155.1).
+Codex model outside `CODEX_ALLOWED_MODELS` or a speed other than `default`, `fast`, `priority`,
+`ultrafast`. The CLI flags were measured on 2026-10-28 (codex-cli 0.155.1) and again on
+2026-12-02 (0.171.0), with the 6.2 models and `ultra` effort.
 
 **A PR is opened as a draft and stays one until its review loop is complete.** CI skips
 drafts (the scaffold's `ci.yml`). Marking the PR ready (`gh pr ready <n>`) starts CI, so it
@@ -55,7 +56,11 @@ step fails. A run that fails doesn't count against the 9.
 - **It takes minutes,** so run it in the background and wait for it to exit.
 - **Codex** gets `GH_TOKEN` from `gh auth token` for that one run, because inside Codex's
   sandbox `gh` can't reach the system keyring. `workspace-write` with network on is the
-  least access under which posting works.
+  least access under which posting works. It runs with `-c features.multi_agent_v2=true`, so
+  it may spawn Codex sub-agents; its prompt says they only read and report, and that it alone
+  posts, since a second marker would count as a second round. A speed the model doesn't offer
+  prints `warning: Configured service tier ... will be omitted` and the run goes on at the
+  default speed.
 - **Claude** runs with `--setting-sources user`, which keeps this repo's default agent and
   hooks out of the reviewer's session. `dontAsk` refuses anything not on the allow-list,
   so the reviewer can read, run vitest on a file, and talk to GitHub, but can't edit files

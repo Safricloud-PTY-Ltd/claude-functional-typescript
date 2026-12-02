@@ -14,8 +14,9 @@ export default defineConfig({
         // A domain's shared test builders are test code, like *.test.ts.
         'packages/*/src/**/test-support/**',
         'packages/*/src/**/index.ts',
-        // Each package's composition root wires and starts; there is nothing to unit-test.
-        'packages/*/src/app/main.ts',
+        // Each package's composition root wires and starts; there is nothing to unit-test. A
+        // React package's is main.tsx.
+        'packages/*/src/app/main.{ts,tsx}',
         'packages/shared/src/stub.ts',
       ],
       thresholds: { lines: 90, functions: 90, branches: 85, statements: 90 },

@@ -1,0 +1,162 @@
+name: ci
+
+# This repo's own CI: the harness under .claude/ and the installer in bin/. scaffold.yml builds a
+# project from the scaffold. The scaffold's assets carry a different ci.yml, for the projects it
+# builds.
+#
+# A PR stays in draft through its review loop and CI runs once, when it is marked ready
+# (ready_for_review); pushes to a ready PR run it again, pushes to a draft don't. To run it on a
+# draft branch: gh workflow run ci.yml --ref <branch>.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A run that joins a group cancels the group's pending run, and with cancel-in-progress its running
+# one too, and GitHub doesn't promise the order events arrive in. So a PR's group is its number,
+# head commit and draft state: only a duplicate event for the same head in the same state can
+# cancel a run. A draft's run (every job skipped) can't cancel the ready one, and a late event for
+# an older head can't cancel a newer head's. The cost: a superseded push's run isn't cancelled.
+# Every other run has a group of its own.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}-{1}-draft-{2}', github.event.pull_request.number, github.event.pull_request.head.sha, github.event.pull_request.draft) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Git Bash on Windows: the shell the hooks run under there, and the one whose `bash` node spawns.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  syntax:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: bash -n, node --check and JSON.parse over every tracked file of each kind
+        run: node .github/scripts/check-syntax.mjs
+
+  test:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: node --test over every tracked *.test.cjs and *.test.mjs under .claude/, bin/ and .github/
+        run: node .github/scripts/run-tests.mjs
+        env:
+          # Every runner image ships Chrome, so the design-preview render tests must render
+          # rather than skip for want of a browser.
+          DESIGN_PREVIEW_REQUIRE_BROWSER: '1'
+
+  assets-format:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      # From inside assets/, so prettier takes the assets' own .prettierrc.json and
+      # .prettierignore, as a project built from them does. Pinned, so this verdict changes only
+      # when this file or the assets do; scaffold.yml checks the same files with the newest
+      # prettier, which is where a reformatting release shows.
+      - name: prettier --check on the scaffold's assets
+        working-directory: .claude/skills/project-scaffold/assets
+        run: npx --yes prettier@3.9.10 --check .
+
+  actionlint:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # Every workflow here and every one the scaffold ships to the projects it builds, found by
+      # glob so a new one is linted without an edit. Composite actions are outside actionlint.
+      - name: actionlint
+        run: |
+          shopt -s nullglob
+          files=(.github/workflows/*.yml .github/workflows/*.yaml .claude/skills/project-scaffold/assets/.github/workflows/*.yml .claude/skills/project-scaffold/assets/.github/workflows/*.yaml)
+          if [ ${#files[@]} -lt 2 ]; then echo "::error::found ${#files[@]} workflow(s) to lint"; exit 1; fi
+          printf 'linting %s\n' "${files[@]}"
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -color "${files[@]}"
+
+  install:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      # A maintainer's working tree has these; a clone never does. Planted so the installer and
+      # the package are both shown to leave them out.
+      - name: Plant the local-only paths .gitignore names
+        run: node .github/scripts/plant-local-only.mjs
+      - name: Install with the checkout's own bin
+        run: |
+          node bin/cli.mjs "$RUNNER_TEMP/local"
+          node .github/scripts/verify-install.mjs "$RUNNER_TEMP/local"
+      # A user's edit to an installed file: a plain re-install must keep it, --force must undo it
+      # (verify-install's byte comparison is the proof).
+      - name: Install again (keeps an edit), with --force (restores it), over itself (refused)
+        run: |
+          edited="$RUNNER_TEMP/local/CLAUDE.md"
+          printf 'edited by the project\n' >> "$edited"
+          again=$(node bin/cli.mjs "$RUNNER_TEMP/local")
+          echo "$again"
+          grep -q 'wrote 0 file(s)' <<<"$again"
+          grep -q 'kept [1-9][0-9]* existing file(s)' <<<"$again"
+          if ! tail -n 1 "$edited" | grep -qx 'edited by the project'; then
+            echo '::error::a plain re-install overwrote an edited file'; exit 1
+          fi
+          forced=$(node bin/cli.mjs "$RUNNER_TEMP/local" --force)
+          echo "$forced"
+          grep -q 'wrote [1-9][0-9]* file(s)' <<<"$forced"
+          if grep -q 'kept' <<<"$forced"; then echo '::error::--force kept a file'; exit 1; fi
+          node .github/scripts/verify-install.mjs "$RUNNER_TEMP/local"
+          if node bin/cli.mjs . ; then echo '::error::installed over the package itself'; exit 1; fi
+          node bin/cli.mjs --help | grep -q '^Bootstrap a project with the Claude Code'
+      - name: Pack, and check what the package holds
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --json --pack-destination "$RUNNER_TEMP/pack" > "$RUNNER_TEMP/pack/pack.json"
+          node .github/scripts/verify-pack.mjs "$RUNNER_TEMP/pack/pack.json"
+      # From an empty directory, so npx can't find this checkout's package.json.
+      - name: Install from the packed tarball with npx
+        run: |
+          mkdir -p "$RUNNER_TEMP/empty"
+          name=$(node -p 'const j = require(process.argv[1]); (Array.isArray(j) ? j[0] : Object.values(j)[0]).filename' "$RUNNER_TEMP/pack/pack.json")
+          tarball="$RUNNER_TEMP/pack/$name"
+          (cd "$RUNNER_TEMP/empty" && npx --yes --package "$tarball" -- create-functional-typescript "$RUNNER_TEMP/packed")
+          node .github/scripts/verify-install.mjs "$RUNNER_TEMP/packed"
+      # The README's own command, at this run's commit: npm fetches it from GitHub, packs it and
+      # runs its bin. On a PR the commit is the merge commit the checkout above also holds, so the
+      # comparison is like for like. Re-running an old PR run after a later push can fail here,
+      # because GitHub has moved the merge ref on: push again or dispatch instead.
+      - name: Install with npx github:, as a user does
+        env:
+          SPEC: github:${{ github.repository }}#${{ github.sha }}
+        run: |
+          (cd "$RUNNER_TEMP/empty" && npx --yes --allow-git=all "$SPEC" "$RUNNER_TEMP/github")
+          node .github/scripts/verify-install.mjs "$RUNNER_TEMP/github"

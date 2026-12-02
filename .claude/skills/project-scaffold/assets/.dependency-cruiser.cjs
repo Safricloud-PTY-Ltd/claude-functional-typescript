@@ -14,6 +14,13 @@
 const MAX_DEPTH = 5;
 const SRC = 'packages/[^/]+/src';
 const dirs = (n) => `${SRC}${'/[^/]+'.repeat(n)}`;
+// A directory named `name` at any depth below a package's src/, never the package's own name
+// (packages/core/ is not a core layer). It captures the package's src/ as $1, which rules that
+// don't use it ignore. An alternation, because depcruise refuses `(.*/)?` as an unsafe regular
+// expression (claude-functional-typescript#45).
+const layer = (name) => `^(${SRC})/(?:${name}/|.*/${name}/)`;
+// Test files of every suite. A test-support/ module (shared test builders) is test code too.
+const TEST_FILE = '\\.test(-d)?\\.tsx?$';
 
 const perDepth = (n) => [
   {
@@ -36,9 +43,9 @@ const perDepth = (n) => [
     severity: 'error',
     // The module's own index.test(-d).ts is the one insider that imports the barrel: it is the
     // acceptance test code-standards requires. Exempted in the lookahead, at the module's own
-    // level only, so a nested module's test still can't reach a parent barrel (issue #14). Its
-    // slow and perf siblings (index.slow.test.ts, index.perf.test.ts) are the same test, split
-    // by how long it takes.
+    // level only, so a nested module's test still can't reach a parent barrel
+    // (claude-functional-typescript#14). Its slow and perf siblings (index.slow.test.ts,
+    // index.perf.test.ts) are the same test, split by how long it takes.
     from: { path: `^(${dirs(n)})/(?!index\\.ts$|index(\\.(slow|perf))?\\.test(-d)?\\.tsx?$)` },
     to: { path: '^$1/index\\.ts$' },
   },
@@ -65,7 +72,7 @@ module.exports = {
           '\\.test\\.tsx?$',
           '\\.test-d\\.tsx?$',
           '^packages/shared/src/stub\\.ts$',
-          '^packages/[^/]+/src/app/main\\.ts$',
+          '^packages/[^/]+/src/app/main\\.tsx?$',
           // Each package's own vitest config is read by the root run, not imported.
           '^packages/[^/]+/vitest\\.config\\.ts$',
         ],
@@ -80,27 +87,62 @@ module.exports = {
       to: { path: `^${dirs(MAX_DEPTH + 1)}/` },
     },
     {
+      // max-depth sees only imported modules. A module nothing imports (a test Vitest collects)
+      // has no incoming edge, so this rule checks such modules themselves
+      // (claude-functional-typescript#45).
+      name: 'max-depth-module',
+      comment: `No unimported module deeper than ${MAX_DEPTH} directories below a package's src/`,
+      severity: 'error',
+      from: {},
+      module: { path: `^${dirs(MAX_DEPTH + 1)}/`, numberOfDependentsLessThan: 1 },
+    },
+    {
       name: 'core-is-pure',
       comment: 'core/ may not import shell/ or app/',
       severity: 'error',
-      from: { path: '/core/' },
-      to: { path: ['/shell/', '^packages/[^/]+/src/app/'] },
+      from: { path: layer('core') },
+      to: { path: [layer('shell'), '^packages/[^/]+/src/app/'] },
     },
+    // Production core and core's tests are separate rules (claude-functional-typescript#45): one
+    // rule let production core import vitest and fast-check, and any package at all type-only.
     {
       name: 'core-has-no-dependencies',
       comment:
-        'Third-party packages and node builtins live behind adapters in shell/; core uses only neverthrow and #shared',
+        'Third-party packages and node builtins live behind adapters in shell/; core uses only neverthrow and #shared, type-only imports included',
       severity: 'error',
-      from: { path: '/core/' },
+      // Every edge is checked by where it lands, local ones included, so a relative import out of
+      // the package's src/ (a config file, say) fails too.
+      from: { path: layer('core'), pathNot: [TEST_FILE, layer('test-support')] },
       to: {
-        dependencyTypesNot: ['local', 'aliased', 'aliased-subpath-import', 'type-only'],
+        pathNot: ['^$1/', '^packages/shared/src/index\\.ts$', 'node_modules/neverthrow/'],
+      },
+    },
+    {
+      name: 'core-tests-have-no-other-dependencies',
+      comment: "core's tests and test-support/ add only vitest and fast-check to what core may use",
+      severity: 'error',
+      // Only core's tests and helpers: a path that is neither a test file nor under test-support/.
+      from: {
+        path: layer('core'),
+        pathNot: `^(?!.*${TEST_FILE})(?!${layer('test-support').slice(1)})`,
+      },
+      to: {
         pathNot: [
+          '^$1/',
+          '^packages/shared/src/index\\.ts$',
           'node_modules/neverthrow/',
           'node_modules/fast-check/',
           'node_modules/vitest/',
-          '^packages/shared/',
         ],
       },
+    },
+    {
+      name: 'ui-is-the-edge',
+      comment:
+        "A domain's ui/ (React components and hooks) sits on top: core/ and shell/ never import it",
+      severity: 'error',
+      from: { path: layer('(?:core|shell)') },
+      to: { path: layer('ui') },
     },
     {
       name: 'shared-is-leaf',
@@ -132,16 +174,28 @@ module.exports = {
     },
     {
       name: 'no-test-imports-in-prod',
+      comment: 'Production code imports no test file and no test-support/ helper',
       severity: 'error',
-      from: { pathNot: '\\.test(-d)?\\.tsx?$' },
-      to: { path: '\\.test(-d)?\\.tsx?$' },
+      // test-support/ is test code on both sides: tests and helpers may import it, production may
+      // not, so a dev-only import behind a helper can't reach production
+      // (claude-functional-typescript#32).
+      from: { pathNot: [TEST_FILE, layer('test-support')] },
+      to: { path: [TEST_FILE, layer('test-support')] },
     },
     // Depth 0 is a package's src/ itself: packages/shared/src/index.ts is a barrel at depth 0,
-    // so its barrel-only and own-barrel rules come from perDepth(0) (PR #22 review, round 1).
+    // so its barrel-only and own-barrel rules come from perDepth(0)
+    // (claude-functional-typescript#22 review, round 1).
     ...Array.from({ length: MAX_DEPTH + 1 }, (_, i) => perDepth(i)).flat(),
   ],
   options: {
     doNotFollow: { path: 'node_modules' },
+    // process.getBuiltinModule('fs') is an import too: without this, core reaches fs past
+    // core-has-no-dependencies (genesys-userconfig-editor#2, review round 9). The runtime
+    // config inherits it.
+    detectProcessBuiltinModuleCalls: true,
+    // A package that builds (a Vite front end, say) writes its bundle here; it isn't source
+    // (claude-functional-typescript#23).
+    exclude: { path: '^packages/[^/]+/dist/' },
     tsConfig: { fileName: 'tsconfig.json' },
     tsPreCompilationDeps: true,
     enhancedResolveOptions: {

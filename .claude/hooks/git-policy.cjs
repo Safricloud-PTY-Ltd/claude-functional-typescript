@@ -1,38 +1,58 @@
 #!/usr/bin/env node
-// Which git and gh commands a sub-agent may run. Called by guard-git.sh with the hook's JSON on
-// stdin; exit 0 allows, exit 2 blocks with the reason on stderr. Deny by default:
+// What a shell command may do, by who runs it. Called by guard-git.sh for Bash, PowerShell and
+// Monitor with the hook's JSON on stdin; exit 0 allows, exit 2 blocks with the reason on stderr.
+// Deny by default:
 //
+//   PowerShell, or a tool the   refused to every sub-agent and to a designer: no reader here
+//   guard doesn't know          can follow PowerShell's quoting and call operators, and
+//                               sub-agents have Bash. The main session's is untouched
+//   Monitor                     refused to a designer, test-writer and implementor; for other
+//                               sub-agents its command is judged as Bash, and one without a
+//                               command is refused
+//   designer (a sub-agent, or   one command only: node .claude/skills/design-preview/render.cjs
+//   a session started with      with the script's own flags, nothing chained, redirected or
+//   `claude --agent designer`)  expanded, and no --out (designer-policy.cjs). Checked before
+//                               anything else, with or without an agent_id
 //   main session (no agent_id)  anything: the orchestrator, or a solo architect
 //   git-manager (a sub-agent)   any git and any gh, but `git push` only in one shape: the
 //                               checked-out effort branch (feat|fix|chore/<id>) under its own
 //                               name (checkPush). The branch, the PR and CI are its job; main
 //                               changes only by merging the PR
-//   every other sub-agent       read-only git verbs (READ_ONLY below), `git -C <dir>` and
-//                               `--no-pager` only as global options; read-only gh (ghReadOnly)
+//   every other sub-agent       read-only git verbs (READ_ONLY below, without --output or grep's
+//                               -O), `git -C <dir>` and `--no-pager` only as global options;
+//                               read-only gh in the shapes gh-policy.cjs lists: help, reads by
+//                               exact command path, GET-only `gh api`, each matched against gh
+//                               2.89's own command tree. Only the git manager runs
+//                               request-review.sh; others may name it to git or `bash -n`
+//   test-writer, implementor    also, first, every word on an allowlist: their validation
+//                               commands, readers, cd, and the git and gh above
+//                               (worker-policy.cjs)
 //   architect (a sub-agent)     also `git add` and `git commit`, with explicit paths, when
 //                               every file git reports the command would stage or commit lies
 //                               in the architect's own territory and in no other
 //
 // git and gh must run as plain commands: behind xargs, env, a shell -c string, eval, or a
-// command substitution the guard can't read them, so it refuses. It fences mistakes by
-// cooperative agents; it is not a sandbox.
+// command substitution the guard can't read them, so it refuses. For the architect, the git
+// manager and Explore it fences mistakes by cooperative agents; it is not a sandbox (`node -e`
+// can run anything). The designer, test-writer and implementor get allowlists instead.
 'use strict';
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const { fromShell, repoRelative, load, refusal } = require('./territory.cjs');
+const { ghRefusal } = require('./gh-policy.cjs');
+const { designerRefusal, designerFence } = require('./designer-policy.cjs');
+const { workerRefusal, workerFence, stripPwdFix } = require('./worker-policy.cjs');
 
+// `archive` is not here: -o writes a file, and nothing in the workflow needs it.
 const READ_ONLY = new Set(['status', 'diff', 'log', 'show', 'grep', 'blame', 'rev-parse', 'ls-files',
-  'ls-tree', 'cat-file', 'describe', 'shortlog', 'merge-base', 'archive', 'rev-list', 'show-ref',
+  'ls-tree', 'cat-file', 'describe', 'shortlog', 'merge-base', 'rev-list', 'show-ref',
   'for-each-ref', 'name-rev', 'check-ignore']);
+const WORKERS = new Set(['test-writer', 'implementor']);
 const LISTING = { branch: ['--show-current', '--list', '-l', '-a', '-r', '-v', '-vv', '--all'], remote: ['-v'] };
 const WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'eval', 'exec', 'xargs', 'env', 'command',
   'sudo', 'nice', 'nohup', 'time', 'timeout', 'pwsh', 'powershell', 'cmd', 'cmd.exe', 'find', 'parallel']);
 
-// gh subcommands that only read, in any group (`gh pr view`, `gh run watch`), and groups that
-// only read.
-const GH_READ = new Set(['view', 'list', 'status', 'diff', 'checks', 'watch']);
-const GH_READ_GROUPS = new Set(['search', 'help', 'version', '--version', '--help', '-h']);
 // git's global options whose value can come as the next word; without this, `git --work-tree .
 // push` would read `.` as the verb.
 const GLOBAL_WITH_VALUE = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--config-env',
@@ -41,6 +61,13 @@ const GLOBAL_WITH_VALUE = new Set(['-c', '--git-dir', '--work-tree', '--namespac
 const isGit = (w) => /(^|[\\/])git(\.exe)?$/i.test(w);
 const isGh = (w) => /(^|[\\/])gh(\.exe)?$/i.test(w);
 const isTool = (w) => isGit(w) || isGh(w);
+
+// Characters JavaScript's \s or a control code would treat as a break, which bash doesn't.
+const UNSPLIT_CODES = [0x85, 0xa0, 0x1680, 0x180e, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff];
+const isUnsplit = (c) => {
+  const n = c.charCodeAt(0);
+  return (n < 0x20 && n !== 0x09 && n !== 0x0a) || n === 0x7f || (n >= 0x2000 && n <= 0x200b) || UNSPLIT_CODES.includes(n);
+};
 
 class Refused extends Error {}
 const refuse = (why) => { throw new Refused(why); };
@@ -87,12 +114,20 @@ function tokenize(s) {
     if ((c === '<' || c === '>' || (c === '&' && s[i + 1] === '>')) && cur !== null && !/^\d+$/.test(cur)) push();
     if (c === '#' && cur === null) { const j = s.indexOf('\n', i); i = j < 0 ? s.length : j; continue; }
     if (c === '\n') { push(); out.push({ op: ';' }); i += 1; continue; }
-    if (/\s/.test(c)) { push(); i += 1; continue; }
-    const redirect = cur === null || /^\d+$/.test(cur) ? /^(&>>?|>>?&?|<&?)(\d+|-)?/.exec(s.slice(i)) : null;
+    // bash splits words on space, tab and newline only. Anything else that looks like a break
+    // (U+00A0, a CR, a vertical tab) is part of the word to bash: reading it as a break would
+    // let a `#` after it pass as a comment while bash runs what follows. So it is refused.
+    if (isUnsplit(c)) refuse(`a control character, or a space bash doesn't split words on (U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}), outside quotes`);
+    if (c === ' ' || c === '\t') { push(); i += 1; continue; }
+    const redirect = cur === null || /^\d+$/.test(cur) ? /^(&>>?|<>|>\||>>?&?|<&?)/.exec(s.slice(i)) : null;
     if (redirect) {
       reset();
-      out.push({ op: redirect[2] ? 'dup' : 'redirect' });
-      i += redirect[0].length; continue;
+      // A copy of a descriptor (2>&1, <&0, >&-) needs >& or <& and a descriptor that is the
+      // whole word: `>2`, `2>1` and `&>2` write the file 2 or 1, and bash reads `>&2out.txt` as
+      // the file 2out.txt. A redirection leaves its target as the next word.
+      const fd = redirect[0].endsWith('&') ? /^(\d+|-)(?=$|[ \t\n;&|()<>])/.exec(s.slice(i + redirect[0].length)) : null;
+      out.push({ op: fd ? 'dup' : 'redirect' });
+      i += redirect[0].length + (fd ? fd[0].length : 0); continue;
     }
     const op = ['&&', '||', ';', '|', '&', '(', ')'].find((o) => s.startsWith(o, i));
     if (op) { push(); out.push({ op }); i += op.length; continue; }
@@ -137,7 +172,7 @@ function invocations(command, cwd) {
     // The guard judges the words it sees; bash would hand git something else.
     if (seg.slice(k).some((t) => t.expands)) refuse('a shell expansion ($, a glob, a brace list or ~) in a git or gh command, which the guard can\'t see past; write the value literally (quote a glob meant for git)');
     if (isGh(head)) {
-      found.push({ tool: 'gh', dir, globals: [], verb: seg[k + 1]?.word ?? '', args: seg.slice(k + 2).map((t) => t.word), assigned });
+      found.push({ tool: 'gh', head, dir, globals: [], verb: seg[k + 1]?.word ?? '', args: seg.slice(k + 2).map((t) => t.word), words: seg.slice(k + 1).map((t) => t.word), assigned });
       continue;
     }
     let at = dir;
@@ -148,7 +183,7 @@ function invocations(command, cwd) {
       globals.push(seg[j].word); j += 1;
       if (GLOBAL_WITH_VALUE.has(seg[j - 1].word)) { globals.push(seg[j]?.word ?? ''); j += 1; }
     }
-    found.push({ tool: 'git', dir: at, globals, verb: seg[j]?.word ?? '', args: seg.slice(j + 1).map((t) => t.word), assigned });
+    found.push({ tool: 'git', head, dir: at, globals, verb: seg[j]?.word ?? '', args: seg.slice(j + 1).map((t) => t.word), assigned });
   }
   return found;
 }
@@ -232,26 +267,6 @@ function checkCommit(inv, root, territories, agentId) {
   checkAffected(root, territories, agentId, 'commit', touched(inv.dir, paths));
 }
 
-// gh that only reads: a read subcommand in any group, a read-only group, `gh auth status`, and
-// `gh api` with no method but GET and no request body.
-function ghReadOnly(inv) {
-  if (inv.verb === '' || GH_READ_GROUPS.has(inv.verb)) return true;
-  if (inv.verb === 'auth') return inv.args[0] === 'status';
-  if (inv.verb === 'api') {
-    const a = inv.args;
-    const body = a.some((x) => /^(-f|-F|--field|--raw-field|--input)(=|$)/.test(x) || /^-[fF]./.test(x));
-    const methods = a.flatMap((x, k) => {
-      if (x === '-X' || x === '--method') return [a[k + 1] ?? ''];
-      if (x.startsWith('--method=')) return [x.slice('--method='.length)];
-      if (/^-X./.test(x)) return [x.slice(2)];
-      return [];
-    });
-    return !body && methods.every((m) => m.toUpperCase() === 'GET');
-  }
-  const sub = inv.args.find((x) => !x.startsWith('-'));
-  return GH_READ.has(sub ?? '');
-}
-
 // The git manager's one fence: main moves only by merging the PR. Rather than judge every way
 // git can spell a destination (clusters, --repo, patterns, deletes, abbreviated refs like
 // heads/main, config-driven mappings), the guard accepts one shape: the effort's own branch,
@@ -282,14 +297,114 @@ function checkPush(inv) {
   if (!['HEAD', '@', current].includes(refspec)) refuse(tick(refspec) + " isn't the checked-out branch, " + tick(current) + '. ' + shape);
 }
 
-function decide(input) {
-  const agentId = input.agent_id;
-  if (!agentId) return;
-  const command = input.tool_input?.command ?? '';
-  const agentType = input.agent_type ?? '';
-  if (/request-review\.sh/.test(command) && agentType !== 'git-manager') {
-    refuse('requesting a review round posts to GitHub, so it is the git manager\'s job. Ask the orchestrator in a report.');
+// The designer's fence, before anything else: a session started with `claude --agent designer`
+// has an agent_type and no agent_id.
+function checkDesigner(input, command) {
+  const root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
+  let tokens;
+  try {
+    tokens = tokenize(command);
+  } catch (e) {
+    if (e instanceof Refused) refuse(designerFence(e.message));
+    throw e;
   }
+  const why = designerRefusal(command, tokens, input.cwd || root, root);
+  if (why) refuse(why);
+}
+
+// The test-writer's and implementor's fence (worker-policy.cjs). Returns the command the git
+// and gh rules then read: the same, less architect.md's leading `cd "$(pwd -W)"`.
+function checkWorker(input, command) {
+  const root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
+  const rest = stripPwdFix(command);
+  let tokens;
+  try {
+    tokens = tokenize(rest);
+  } catch (e) {
+    if (e instanceof Refused) refuse(workerFence(e.message));
+    throw e;
+  }
+  const why = workerRefusal(rest, tokens, input.cwd || root, root);
+  if (why) refuse(why);
+  return rest;
+}
+
+// Commands that may name request-review.sh because they only read it: none of them runs a file
+// it is handed (rg's --pre, sed's e and awk's system() do, so they aren't here). git and gh
+// keep their own rules further down; node only runs tests or checks syntax. Bare names only:
+// ./tools/grep is whatever program sits there.
+const READS_SCRIPT = new Set(['git', 'gh', 'grep', 'cat', 'head', 'tail', 'wc', 'ls', 'diff', 'shellcheck']);
+const readsScript = (words) => READS_SCRIPT.has(words[0])
+  || (words[0] === 'node' && ['--test', '--check'].includes(words[1]))
+  || (/^(ba)?sh$/.test(words[0]) && words[1] === '-n');
+
+// Only the git manager requests a review round. A segment that names the script passes only
+// when its command reads it (READS_SCRIPT, `node --test`, `bash -n`), so the architect whose
+// territory holds it can stage, grep, test and syntax-check it; anything else that names it,
+// an environment prefix included, is refused.
+function checkReviewRequest(command) {
+  if (!/request-review\.sh/.test(command)) return;
+  const why = 'requesting a review round posts to GitHub, so it is the git manager\'s job. Ask the orchestrator in a report.';
+  let tokens;
+  try { tokens = tokenize(command); } catch { refuse(why); }
+  const segments = [[]];
+  tokens.forEach((t) => { if (t.op && t.op !== 'dup' && t.op !== 'redirect') segments.push([]); else if (!t.op) segments[segments.length - 1].push(t); });
+  for (const seg of segments) {
+    const words = seg.map((t) => t.word);
+    if (words.some((w) => /request-review\.sh/.test(w)) && !readsScript(words)) refuse(why);
+  }
+}
+
+// git grep's options that take a value: short ones end a cluster (the rest of the word, or the
+// next word, is the value: `-eOrderId` searches for OrderId), long ones take the next word.
+const GREP_SHORT_VALUED = 'efABCm';
+const GREP_LONG_VALUED = new Set(['--regexp', '--file', '--after-context', '--before-context', '--context', '--max-count', '--max-depth', '--threads']);
+
+// What a sub-agent's read-only git may not carry: --output (diff, log and show write the file it
+// names; git takes any unambiguous prefix, so --outp= too) and grep's -O (it runs the pager it
+// names). Option values are skipped, so a pattern is never read as an option.
+function checkReadArgs(inv, allowedHere) {
+  const grep = inv.verb === 'grep';
+  const writes = (a) => refuse(`\`git ${inv.verb} ${a}\` writes a file or runs a program. ${allowedHere}`);
+  for (let k = 0; k < inv.args.length; k += 1) {
+    const a = inv.args[k];
+    if (a === '--') return;
+    if (a.startsWith('--')) {
+      const name = a.split('=')[0];
+      if (name.length >= 4 && ('--output'.startsWith(name) || '--open-files-in-pager'.startsWith(name))) writes(a);
+      if (grep && GREP_LONG_VALUED.has(name) && !a.includes('=')) k += 1;
+      continue;
+    }
+    if (!grep || !a.startsWith('-') || a === '-') continue;
+    for (let j = 1; j < a.length; j += 1) {
+      if (a[j] === 'O') writes(a);
+      if (GREP_SHORT_VALUED.includes(a[j])) { if (j === a.length - 1) k += 1; break; }
+    }
+  }
+}
+
+const SHELL_TOOLS = new Set(['Bash', 'Monitor']);
+
+function decide(input) {
+  const tool = input.tool_name ?? 'Bash';
+  const agentType = input.agent_type ?? '';
+  const agentId = input.agent_id;
+  const fenced = Boolean(agentId) || agentType === 'designer';
+  // PowerShell has no reader here, and its quoting and call operators (& 'g'+'it', iex,
+  // Start-Process) make one a losing game; sub-agents have Bash. An unknown tool is refused too.
+  if (!SHELL_TOOLS.has(tool)) {
+    if (fenced) refuse(`${tool === 'PowerShell' ? 'PowerShell' : `the ${tool} tool`} is the main session's: sub-agents run commands through Bash, where the guard can read them.`);
+    return;
+  }
+  if (tool === 'Monitor' && fenced) {
+    if (agentType === 'designer' || WORKERS.has(agentType)) refuse(`Monitor is not the ${agentType}'s: it runs its brief's commands through Bash.`);
+    if (typeof input.tool_input?.command !== 'string') refuse('a Monitor with no command the guard can read is the main session\'s.');
+  }
+  const raw = input.tool_input?.command ?? '';
+  if (agentType === 'designer') { checkDesigner(input, raw); return; }
+  if (!agentId) return;
+  const command = WORKERS.has(agentType) ? checkWorker(input, raw) : raw;
+  if (agentType !== 'git-manager') checkReviewRequest(command);
   if (!/\b(git|gh)\b/.test(command)) return;
   const root = process.env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
   const cwd = input.cwd || root;
@@ -299,7 +414,7 @@ function decide(input) {
     ? 'The git manager runs any git and gh, but main changes only by merging the PR, no remote ref is deleted, and a force push takes --force-with-lease.'
     : architect
     ? 'An architect runs read-only git and gh, plus `git add -- <paths>` and `git commit -m <msg> -- <paths>` on its own files. The branch, the working tree, the remote, the PR and CI belong to the git manager; ask the orchestrator in a report.'
-    : 'Sub-agents edit; the architect commits. Read-only git (status, diff, log, show, grep, blame) and read-only gh (view, list, status, diff, checks) are fine. Put what you changed in your report.';
+    : 'Sub-agents edit; the architect commits. Read-only git (status, diff, log, show, grep, blame) and read-only gh (views, lists, diffs, checks, help) are fine. Put what you changed in your report.';
   let found;
   try {
     found = invocations(command, cwd);
@@ -315,9 +430,17 @@ function decide(input) {
     refuse('`git push` runs alone in its own call, with nothing chained before or after it (&&, ;, |, a newline), so the guard checks the branch the push will actually use.');
   }
   for (const inv of found) {
+    // A path (./tools/git, /usr/local/bin/gh) is whatever program sits there, given git's or
+    // gh's permissions by its name. Sub-agents run them by bare name, from PATH.
+    if (!manager && inv.head !== inv.tool) refuse(`\`${inv.head}\`: run ${inv.tool} by its bare name, not a path, so the guard knows which program runs. ${allowedHere}`);
     if (inv.tool === 'gh') {
-      if (manager || ghReadOnly(inv)) continue;
-      refuse(`\`gh ${[inv.verb, inv.args[0]].filter(Boolean).join(' ')}\` changes GitHub state, or the guard can't tell that it doesn't. ${allowedHere}`);
+      if (manager) continue;
+      // GH_HOST, GH_ENTERPRISE_TOKEN, GH_DEBUG and the like change where gh goes and what it
+      // prints, round the shapes gh-policy checks (it refuses --hostname for that reason).
+      if (inv.assigned) refuse(`\`gh\` with environment variables set in front of it: run it plainly. ${allowedHere}`);
+      const why = ghRefusal(inv.words);
+      if (why) refuse(`${why} ${allowedHere}`);
+      continue;
     }
     if (manager) {
       if (inv.verb === 'push') {
@@ -329,7 +452,7 @@ function decide(input) {
     }
     const extra = inv.globals.filter((g) => !['--no-pager'].includes(g));
     if (extra.length) refuse(`\`git ${extra.join(' ')}\`: only -C and --no-pager are allowed before the verb. ${allowedHere}`);
-    if (READ_ONLY.has(inv.verb)) continue;
+    if (READ_ONLY.has(inv.verb)) { checkReadArgs(inv, allowedHere); continue; }
     if (LISTING[inv.verb] && inv.args.every((a) => LISTING[inv.verb].includes(a))) continue;
     if (architect && (inv.verb === 'add' || inv.verb === 'commit')) {
       if (inv.assigned) refuse(`\`git ${inv.verb}\` with environment variables set in front of it: run it plainly.`);

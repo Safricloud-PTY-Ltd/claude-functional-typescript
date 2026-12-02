@@ -34,6 +34,12 @@ function setup(t, files) {
   guard.at = (agentType, ...segments) => run(agentType, path.join(repo, ...segments));
   // The path exactly as given, unresolved.
   guard.raw = run;
+  // Any hook input, as given.
+  guard.input = (input) => spawnSync('bash', [path.join(hooks, 'guard-writes.sh')], {
+    input: JSON.stringify(input),
+    env: { ...process.env, CLAUDE_PROJECT_DIR: repo },
+    encoding: 'utf8',
+  });
   guard.repo = repo;
   return guard;
 }
@@ -114,4 +120,61 @@ test('a designer cannot climb out of its folder with .. in the path it gives', (
   // The same shape that stays inside is still allowed.
   const inside = [design, 'drafts', '..', 'option-a.html'].join(path.sep);
   assert.equal(guard.raw('designer', inside).status, 0, inside);
+});
+
+// #25: the marker alone isn't the rule. A barrel, a types.ts or a non-TS file can carry @stub.
+test('an implementor never takes a barrel, a types.ts or a non-TS file, even with a @stub in it', (t) => {
+  const guard = setup(t, []);
+  const put = (file) => fs.writeFileSync(path.join(guard.repo, ...ORDERS, file), '// @stub orders-1.2\n');
+  ['lineTotal.ts', 'Row.tsx', 'index.ts', 'index.tsx', 'types.ts', 'data.json', 'notes.md', 'lineTotal.mts', 'lineTotal.js'].forEach(put);
+  for (const file of ['index.ts', 'index.tsx', 'types.ts']) {
+    const r = guard('implementor', file);
+    assert.equal(r.status, 2, file);
+    assert.match(r.stderr, /is the architect's\. An implementor edits only an existing `\.ts` or `\.tsx` file under `packages\/<pkg>\/src\/` that carries an `@stub` marker, and never a barrel/, file);
+  }
+  for (const file of ['data.json', 'notes.md', 'lineTotal.mts', 'lineTotal.js']) {
+    const r = guard('implementor', file);
+    assert.equal(r.status, 2, file);
+    assert.match(r.stderr, /is not a \.ts or \.tsx file/, file);
+  }
+  for (const file of ['lineTotal.ts', 'Row.tsx']) assert.equal(guard('implementor', file).status, 0, file);
+});
+
+test('a lock the implementor already holds does not open a types.ts to it', (t) => {
+  const guard = setup(t, ['types.ts']);
+  const rel = [...ORDERS, 'types.ts'].join('/');
+  fs.mkdirSync(path.join(guard.repo, '.claude', 'locks'), { recursive: true });
+  fs.writeFileSync(path.join(guard.repo, '.claude', 'locks', rel.split('/').join('__')), 'a-implementor');
+  const r = guard('implementor', 'types.ts');
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /is the architect's/);
+});
+
+test('NotebookEdit: a notebook path is fenced like any file, and one with no path is refused', (t) => {
+  const guard = setup(t, []);
+  const notebook = (agentType, segments, extra = {}) => guard.input({
+    agent_id: `a-${agentType}`, agent_type: agentType, tool_name: 'NotebookEdit',
+    tool_input: { notebook_path: path.join(guard.repo, ...segments), ...extra },
+  });
+  assert.equal(notebook('designer', [...DESIGN, 'study.ipynb']).status, 0, 'designer, design folder');
+  assert.match(notebook('designer', ['packages', 'app', 'study.ipynb']).stderr, /the designer writes only inside/);
+  fs.writeFileSync(path.join(guard.repo, ...ORDERS, 'study.ipynb'), '{"note":"@stub"}');
+  assert.match(notebook('implementor', [...ORDERS, 'study.ipynb']).stderr, /is not a \.ts or \.tsx file/);
+  assert.match(notebook('test-writer', [...ORDERS, 'study.ipynb']).stderr, /test-writer writes only/);
+  const none = guard.input({ agent_id: 'a-1', agent_type: 'architect', tool_name: 'NotebookEdit', tool_input: {} });
+  assert.equal(none.status, 2);
+  assert.match(none.stderr, /NotebookEdit with no path/);
+  const main = guard.input({ tool_name: 'NotebookEdit', tool_input: { notebook_path: path.join(guard.repo, 'x.ipynb') } });
+  assert.equal(main.status, 0, 'the main session');
+});
+
+test('a session started as the designer (agent_type, no agent_id) is fenced like a designer sub-agent', (t) => {
+  const guard = setup(t, []);
+  const solo = (segments) => guard.input({ agent_type: 'designer', tool_name: 'Write', tool_input: { file_path: path.join(guard.repo, ...segments) } });
+  assert.equal(solo([...DESIGN, 'option-a.html']).status, 0, 'its design folder');
+  const r = solo(['CLAUDE.md']);
+  assert.equal(r.status, 2, 'CLAUDE.md');
+  assert.match(r.stderr, /the designer writes only inside/);
+  const main = guard.input({ agent_type: 'orchestrator', tool_name: 'Write', tool_input: { file_path: path.join(guard.repo, 'CLAUDE.md') } });
+  assert.equal(main.status, 0, 'a session started as the orchestrator');
 });

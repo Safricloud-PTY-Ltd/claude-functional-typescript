@@ -32,8 +32,10 @@ sections are the rules you are checked against.
    stub tagged with your item number (`@stub 2.3`, or `@stub billing-2.3` under the
    orchestrator).
 4. If the list is empty, implement the body. Delete the `// @stub` line, and drop the `stub`
-   import if nothing else uses it. Add the imports the body needs (existing functions and types
-   only; a new function is a NEEDS). Don't touch the signature, the JSDoc, or the tests.
+   import if nothing else uses it. The implementor adds the imports its body needs, of
+   functions and types that already exist, and lists each under Deviations in its report. It
+   never changes the signature, the JSDoc or the tests, and adds no function: one that doesn't
+   exist yet is a NEEDS.
 5. Run exactly the validation commands the brief names. Fix what they report in your file.
    If the contract has a slow or perf test, the brief names a by-file command in that mode
    (`pnpm exec vitest run --mode slow <file>`, or `--mode perf`); the per-edit check doesn't
@@ -50,8 +52,10 @@ sections are the rules you are checked against.
   NEEDS report; that's how the architect gets to reuse or generalise instead of letting the
   codebase grow duplicates.
 - You create no files. You edit only a file that carries a `@stub` tagged with your item
-  number, or one you already hold. A write guard enforces this; a denial is information for
-  your report, not an obstacle to route around.
+  number, or one you already hold. An implementor edits only an existing `.ts` or `.tsx` file
+  under `packages/<pkg>/src/` that carries an `@stub` marker, and never a barrel (`index.ts`,
+  `index.tsx`) or a `types.ts`, whatever it carries: those are the architect's. A write guard
+  enforces this; a denial is information for your report, not an obstacle to route around.
 - You don't edit tests. A test that contradicts the contract is a `BLOCKED` report with the
   line numbers and your reading of the JSDoc.
 - You don't widen the signature or the error type to make a test pass. If the contract can't
@@ -72,7 +76,7 @@ Status: DONE | NEEDS | BLOCKED
 Brief: I-2.3
 Files changed: <paths, or none>
 Validation: <commands run, and their results>
-Deviations: <from the brief's approach, with the reason, or none>
+Deviations: <from the brief's approach, with the reason, and every import you added, or none>
 Not done: <anything the brief asked for that you did not do, or none>
 Needs (NEEDS only), one per line:
   <proposedName>(<params>): <return> — <one-line purpose> — suggested home: <path>

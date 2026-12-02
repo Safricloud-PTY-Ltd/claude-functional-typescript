@@ -1,0 +1,44 @@
+name: setup
+description: >-
+  Node 24, and the bash a user's machine runs the hooks with, put first on PATH: on macOS the
+  system bash 3.2, ahead of any newer one an image or a later step adds; on Windows Git Bash,
+  ahead of WSL's. Fails if node would spawn any other bash.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+    - if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/system-bash"
+        ln -sf /bin/bash "$RUNNER_TEMP/system-bash/bash"
+        echo "$RUNNER_TEMP/system-bash" >> "$GITHUB_PATH"
+    # The image also has WSL's C:\Windows\System32\bash.exe, which a PATH search can reach
+    # first; Git Bash is where the runner-images readme says (gitbash.exe).
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: echo 'C:\Program Files\Git\bin' >> "$GITHUB_PATH"
+    # What node itself spawns as `bash`, since that is how the hooks' tests and the smoke test
+    # start it. On Windows, Git Bash says OSTYPE msys, or cygwin once built on MSYS2's
+    # x86_64-pc-cygwin triplet (MSYS2, 2025-06-20; windows-latest's bash 5.3 says cygwin), so
+    # the name alone can't tell it from a Cygwin install: its root must also be Git's. WSL's bash
+    # says linux-gnu and has no cygpath.
+    - shell: bash
+      run: |
+        node --version
+        npm --version
+        git --version
+        spawn() { node -e 'process.stdout.write(require("node:child_process").execFileSync("bash", ["-c", process.argv[1]], { encoding: "utf8" }).trim())' "$1" 2>/dev/null; }
+        spawned=$(spawn 'echo $BASH_VERSION $OSTYPE') || spawned='(failed)'
+        echo "node spawns bash: $spawned"
+        if [ "$RUNNER_OS" = Windows ]; then
+          root=$(spawn 'cygpath -w /') || root='(no cygpath)'
+          echo "its root: $root"
+          case "$root" in *'\Git' | *'\Git\') ;; *) spawned="$spawned, root $root, not Git for Windows" ;; esac
+        fi
+        case "$RUNNER_OS:$spawned" in
+          macOS:3.2.*|Linux:*linux*|Windows:*msys|Windows:*cygwin) ;;
+          *) echo "::error::node spawns the wrong bash on $RUNNER_OS: $spawned"; exit 1 ;;
+        esac
