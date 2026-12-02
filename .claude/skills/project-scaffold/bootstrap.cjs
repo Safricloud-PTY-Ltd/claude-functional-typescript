@@ -324,7 +324,9 @@ function copyAssets(target, name, overwrite, { beforeWrite = () => {}, pnpmVersi
       try {
         writeNew(to, text);
       } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
+        // A clash is reported as one only when its staged copy is gone; a .tmp left behind
+        // surfaces as the error, with tempFile and cleanupError on it.
+        if (error.code !== 'EEXIST' || error.cleanupError !== undefined) throw error;
         return kindAt(to) === 'file' ? { problems: [], clashes: [to], written } : notRegular;
       }
     }
@@ -415,11 +417,15 @@ function main(argv) {
     process.stderr.write(`bootstrap: ${error}\n${USAGE}\n`);
     return 1;
   }
-  const target = path.resolve(options.target);
-  if (!ensureDirectory(target)) {
-    process.stderr.write(`bootstrap: ${target} is not a directory and can't be made one\n`);
+  const requested = path.resolve(options.target);
+  if (!ensureDirectory(requested)) {
+    process.stderr.write(`bootstrap: ${requested} is not a directory and can't be made one\n`);
     return 1;
   }
+  // Resolved once: a target given as a link (a deployment's `current`) may move mid-run, and
+  // the checks, the copy, `git init` and every pnpm step must all act on the directory it
+  // named at the start. Messages keep the spelling that was asked for.
+  const target = fs.realpathSync.native(requested);
   const git = options.install ? gitState(target) : { init: false };
   if (git.error !== undefined) {
     process.stderr.write(`bootstrap: ${git.error}\n`);
@@ -450,7 +456,7 @@ function main(argv) {
     );
     return 1;
   }
-  process.stdout.write(`bootstrap: copied ${written} files into ${target}\n`);
+  process.stdout.write(`bootstrap: copied ${written} files into ${requested}\n`);
   if (pnpm === undefined) return 0;
 
   // no-stubs (git grep) and lefthook both need a repository.

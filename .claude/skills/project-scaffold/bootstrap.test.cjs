@@ -300,16 +300,34 @@ for (const [name, at] of [['linkSync', 1], ['copyFileSync', 1], ['renameSync', 1
 }
 `;
 
-test('a full run publishes every file exactly once, package.json with the pnpm that ran it', { skip: gitMissing && 'git is not on PATH' }, (t) => {
-  const dir = tempDir(t);
+// A pnpm for full runs, in node so one body serves sh and cmd. --version prints 11.24.0; any
+// other call writes a marker file into its cwd, and the first such call, when FAKE_RETARGET
+// names a link, points that link at FAKE_RETARGET_TO (a deployment's `current` moving).
+const FAKE_PNPM = `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+if (process.argv[2] === '--version') {
+  console.log('11.24.0');
+} else {
+  fs.writeFileSync(path.join(process.cwd(), 'pnpm-ran-here-' + process.hrtime.bigint()), '');
+  const link = process.env.FAKE_RETARGET;
+  const flag = link && link + '.moved';
+  if (link && !fs.existsSync(flag)) {
+    fs.rmSync(link, { recursive: false, force: true });
+    fs.symlinkSync(process.env.FAKE_RETARGET_TO, link, 'junction');
+    fs.writeFileSync(flag, '');
+  }
+}
+`;
+
+/** Runs the whole script with the fake pnpm first on PATH and the recorder preloaded. */
+const runFull = (t, dir, args, extraEnv = {}) => {
   const work = tempDir(t);
-  const target = path.join(dir, 'project');
   const fakes = path.join(work, 'fakes');
   fs.mkdirSync(fakes);
-  // A pnpm that answers every call with a version and does nothing: --version is read, and
-  // add and exec succeed without installing anything.
-  fs.writeFileSync(path.join(fakes, 'pnpm'), '#!/bin/sh\necho 11.24.0\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(fakes, 'pnpm.cmd'), '@echo 11.24.0\r\n');
+  fs.writeFileSync(path.join(fakes, 'fake-pnpm.cjs'), FAKE_PNPM);
+  fs.writeFileSync(path.join(fakes, 'pnpm'), '#!/bin/sh\nexec node "$(dirname "$0")/fake-pnpm.cjs" "$@"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(fakes, 'pnpm.cmd'), '@node "%~dp0fake-pnpm.cjs" %*\r\n');
   const recorder = path.join(work, 'recorder.cjs');
   fs.writeFileSync(recorder, RECORDER);
   const log = path.join(work, 'publishes.log');
@@ -320,15 +338,53 @@ test('a full run publishes every file exactly once, package.json with the pnpm t
     [pathKey]: `${fakes}${path.delimiter}${process.env[pathKey]}`,
     GIT_CEILING_DIRECTORIES: path.dirname(fs.realpathSync.native(dir)),
     PUBLISH_LOG: log,
-    PUBLISH_TARGET: target,
+    // Writes land on the canonical path, so the recorder watches that spelling.
+    PUBLISH_TARGET: fs.realpathSync.native(dir),
+    ...extraEnv,
   };
-  const run = spawnSync(process.execPath, ['--require', recorder, SCRIPT, '--name', 'demo', '--target', target, '--no-lefthook'], { env, encoding: 'utf8' });
-  assert.equal(run.status, 0, run.stderr);
+  const run = spawnSync(process.execPath, ['--require', recorder, SCRIPT, ...args], { env, encoding: 'utf8' });
   const published = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
-  const counts = Map.groupBy(published, (file) => file);
-  assert.equal(counts.size, bootstrap.listAssets().length);
-  assert.deepEqual([...counts].filter(([, times]) => times.length !== 1), []);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(target, 'package.json'), 'utf8')).packageManager, 'pnpm@11.24.0');
+  return { run, published };
+};
+
+for (const overwrite of [false, true]) {
+  test(`a full run publishes every file exactly once${overwrite ? ' with --overwrite over an existing manifest' : ''}`, { skip: gitMissing && 'git is not on PATH' }, (t) => {
+    const dir = tempDir(t);
+    const target = path.join(dir, 'project');
+    if (overwrite) {
+      fs.mkdirSync(target);
+      fs.writeFileSync(path.join(target, 'package.json'), '{ "name": "old" }\n');
+    }
+    const args = ['--name', 'demo', '--target', target, '--no-lefthook', ...(overwrite ? ['--overwrite'] : [])];
+    const { run, published } = runFull(t, dir, args);
+    assert.equal(run.status, 0, run.stderr);
+    const counts = Map.groupBy(published, (file) => file);
+    assert.equal(counts.size, bootstrap.listAssets().length);
+    assert.deepEqual([...counts].filter(([, times]) => times.length !== 1), []);
+    const manifest = JSON.parse(fs.readFileSync(path.join(target, 'package.json'), 'utf8'));
+    assert.equal(manifest.packageManager, 'pnpm@11.24.0');
+    assert.equal(manifest.name, 'demo');
+  });
+}
+
+test('a full run keeps working in the directory its target link named, if the link moves', { skip: gitMissing && 'git is not on PATH' }, (t) => {
+  const dir = tempDir(t);
+  const first = path.join(dir, 'first');
+  const second = path.join(dir, 'second');
+  fs.mkdirSync(first);
+  fs.mkdirSync(second);
+  const current = path.join(dir, 'current');
+  fs.symlinkSync(first, current, 'junction');
+  // The fake pnpm moves `current` to second/ during the first install step.
+  const { run } = runFull(t, dir, ['--name', 'demo', '--target', current, '--no-lefthook'], {
+    FAKE_RETARGET: current,
+    FAKE_RETARGET_TO: second,
+  });
+  assert.equal(run.status, 0, run.stderr);
+  assert.ok(fs.existsSync(path.join(first, 'package.json')) && fs.existsSync(path.join(first, '.git')));
+  const ran = (where) => fs.readdirSync(where).filter((name) => name.startsWith('pnpm-ran-here-'));
+  assert.equal(ran(first).length, 3, 'every pnpm step ran in first/');
+  assert.deepEqual(ran(second), [], 'no pnpm step followed the moved link');
 });
 
 // Publication counts are the full-run test's job; this one checks the seam and the manifest.
@@ -404,6 +460,38 @@ test('copyAssets removes its temp file when staging fails, and keeps the error',
   assert.throws(() => bootstrap.copyAssets(closeDir, 'demo', false), { code: 'EIO' });
   fs.closeSync = realClose;
   assert.deepEqual(filesUnder(closeDir).filter((file) => file.endsWith('.tmp')), []);
+});
+
+test('copyAssets reports a late file whose staged copy can\'t be removed as an error, not a clash', (t) => {
+  const dir = tempDir(t);
+  const realRm = fs.rmSync;
+  t.after(() => {
+    fs.rmSync = realRm;
+  });
+  const late = path.join(dir, 'tsconfig.json');
+  // Only the late file's staged copy can't be removed; every other file publishes normally.
+  fs.rmSync = (at, ...rest) => {
+    const name = path.basename(String(at));
+    if (name.startsWith('.tsconfig.json.') && name.endsWith('.tmp')) {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    }
+    return realRm(at, ...rest);
+  };
+  let thrown;
+  try {
+    bootstrap.copyAssets(dir, 'demo', false, {
+      beforeWrite: (to) => {
+        if (to === late) fs.writeFileSync(late, 'late');
+      },
+    });
+  } catch (error) {
+    thrown = error;
+  }
+  fs.rmSync = realRm;
+  assert.equal(thrown?.code, 'EEXIST');
+  assert.match(thrown.tempFile, /\.tmp$/);
+  assert.equal(thrown.cleanupError?.code, 'EACCES');
+  assert.equal(fs.readFileSync(late, 'utf8'), 'late');
 });
 
 test('copyAssets keeps the first error when removing the temp file fails too', (t) => {
