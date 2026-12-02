@@ -39,8 +39,10 @@ still holds; only the way a brief is dispatched changes.
   and it survives your tool call. It is not detached: a detached runner has no console to hand
   down, and on Windows a console window flashed on every brief; the foreground launcher ran a
   real brief with no window (2026-10-28). `wait` blocks up to nine minutes per call and can be
-  called again; exit 3 means still
-  running, exit 4 means the run's process died (its Bash task was killed) with no result. `wait`
+  called again. Always give it the turn you're waiting for: 0 after `start`, n after the n-th
+  resume (the one that sent `answer-<n>.md`). The background `start` or `resume` may not have
+  published its turn yet when `wait` begins; with the turn named, `wait` waits for that turn
+  instead of reporting the previous one. Exit 3 means not started yet or still running, exit 4 means the run's process died (its Bash task was killed) with no result. `wait`
   returns as soon as it sees the pid gone. It takes the dead turn's file check against that
   turn's baseline, keeps it in `meta.json` marked as died, writes it to `report.md` and
   `report-<n>.md`, and prints it. Resolve its lines as for any report before you start a fresh
@@ -77,7 +79,7 @@ still holds; only the way a brief is dispatched changes.
    in its own Bash call:
 
    ```bash
-   node .claude/skills/codex-subagents/codex-subagent.cjs wait "<dir>/run"   # exit 3 = still running; call again
+   node .claude/skills/codex-subagents/codex-subagent.cjs wait "<dir>/run" 540 0   # turn 0; exit 3 = not done yet, call again
    ```
 
    Model, effort and speed come from the role's settings (CLAUDE.md **Models**); the 6th `start`
@@ -100,7 +102,7 @@ still holds; only the way a brief is dispatched changes.
 
    ```bash
    node $W resume "<dir>/run" "<dir>/in/answer-1.md" ["<dir>/in/added-1.txt"]   # the answer, as text
-   node $W wait "<dir>/run"
+   node $W wait "<dir>/run" 540 1   # the turn this resume starts: 1 for answer-1, 2 for answer-2
    ```
 
    For a NEEDS you answer by creating a stub, write the stub (and dispatch and finish its T

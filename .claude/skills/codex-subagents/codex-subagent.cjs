@@ -8,8 +8,10 @@
 // sub-agent) and the live territories. It never reverts anything; the architect decides.
 //
 //   node codex-subagent.cjs start  <test-writer|implementor> <workstream> <brief.md> <allowed.txt> <outdir> [effort]
-//   node codex-subagent.cjs wait   <outdir> [seconds=540]     prints the report when done; exit 3 if still running,
-//                                                             exit 4 if the run's process died without finishing
+//   node codex-subagent.cjs wait   <outdir> [seconds=540] [turn]
+//                                                             prints that turn's report when done (0 after start, n
+//                                                             after the n-th resume; default the current turn); exit 3
+//                                                             if not started or still running, exit 4 if it died
 //   node codex-subagent.cjs resume <outdir> <message.md> [added.txt]
 //                                                             continues the same Codex session (answers to NEEDS);
 //                                                             added.txt grants more files from this turn on
@@ -132,7 +134,10 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
   '-o', lastFile, '-',
 ];
 
-// Runs codex synchronously, then writes the exit code and the report.
+// Runs codex synchronously, then publishes the turn. The order is what a concurrent wait, or a
+// retry after a crash, relies on: events and stderr, then meta.json with the turn's file check,
+// then both reports, and exit-<n> last, so an exit file means the reports are there. Every file
+// goes through writeAtomic, so no reader ever sees half of one.
 function run(outdir, mode, codexJs) {
   const saved = JSON.parse(read(path.join(outdir, 'meta.json')));
   // Runs started before the per-role settings existed carry no model or tier; fill from the role.
@@ -143,8 +148,8 @@ function run(outdir, mode, codexJs) {
   const r = spawnSync(process.execPath, codexArgv(codexJs, meta, last, mode), {
     input: prompt, cwd: ROOT, maxBuffer: 1 << 28, encoding: 'utf8',
   });
-  fs.writeFileSync(path.join(outdir, `events-${n}.jsonl`), r.stdout || '');
-  fs.writeFileSync(path.join(outdir, `stderr-${n}.log`), (r.stderr || '') + (r.error ? `\n${r.error}` : ''));
+  writeAtomic(path.join(outdir, `events-${n}.jsonl`), r.stdout || '');
+  writeAtomic(path.join(outdir, `stderr-${n}.log`), (r.stderr || '') + (r.error ? `\n${r.error}` : ''));
   const thread = (r.stdout || '').split('\n').map((l) => { try { return JSON.parse(l); } catch { return undefined; } })
     .find((e) => e && (e.type === 'thread.started' || e.thread_id));
   if (thread && !meta.threadId) meta.threadId = thread.thread_id || thread.id;
@@ -152,14 +157,24 @@ function run(outdir, mode, codexJs) {
   meta.audit = [...(meta.audit || []).filter((t) => t.turn !== n), { turn: n, lines: checkTurn(outdir, meta, n) }];
   saveMeta(outdir, meta);
   publish(outdir, meta, n, r.status, r.stdout || '');
-  fs.writeFileSync(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
+  writeAtomic(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
 }
 
-// Writes whole or not at all: a crash mid-write leaves the previous file, never half of one.
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// Writes whole or not at all: a crash mid-write leaves the previous file (or none), never half of
+// one, and a reader sees the old text or the new. The only writeFileSync in this file (a test
+// holds it to that). On Windows a rename over a file another process has open fails with EPERM
+// or EBUSY for that moment, so it is retried for up to a second.
 function writeAtomic(file, text) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  for (let attempt = 0; ; attempt += 1) {
+    try { fs.renameSync(tmp, file); return; } catch (e) {
+      if (attempt >= 50 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      sleep(20);
+    }
+  }
 }
 const saveMeta = (outdir, meta) => writeAtomic(path.join(outdir, 'meta.json'), JSON.stringify(meta, null, 2));
 
@@ -283,12 +298,14 @@ function fileCheck({ before, after, meta, holders, siblings }) {
 // A resume's grant: files the architect adds at handoff, typically a helper stub it wrote for a
 // NEEDS. They join the allowed list, and those that carry @stub now join the stubbed ones (an
 // allowed file stubbed at an earlier turn stays: the implementor holds it). Recorded per turn.
+// A run the earlier wrapper started has no stubbed list: its original allowed files keep the
+// leniency they always had, but every grant is checked.
 function mergeGrant(meta, grant, hasStub) {
   if (grant.length === 0) return meta;
   return {
     ...meta,
     allowed: [...new Set([...meta.allowed, ...grant])],
-    stubbed: meta.stubbed && [...new Set([...meta.stubbed, ...grant.filter(hasStub)])],
+    stubbed: [...new Set([...(meta.stubbed ?? meta.allowed), ...grant.filter(hasStub)])],
     grants: [...(meta.grants || []), { turn: meta.turns, files: grant }],
   };
 }
@@ -338,10 +355,9 @@ function report(outdir, meta, n, status, stdout) {
 // next to DETACHED_PROCESS), and a windowsHide child gets a console of its own rather than
 // sharing one. With the detached runner a console window flashed on every brief on Windows;
 // with this foreground launcher a real brief ran with no window (owner-observed, 2026-10-28).
-// The pid lets `wait` tell a killed run from a slow one.
+// The pid, which start and resume save in meta.json before they get here, lets `wait` tell a
+// killed run from a slow one.
 function launch(outdir, mode, codexJs) {
-  const metaFile = path.join(outdir, 'meta.json');
-  fs.writeFileSync(metaFile, JSON.stringify({ ...JSON.parse(read(metaFile)), pid: process.pid }, null, 2));
   run(outdir, mode, codexJs);
 }
 
@@ -365,15 +381,17 @@ function runState(outdir) {
 // A turn whose process died (its Bash task killed) wrote no exit file. The first time the death
 // is seen, by wait or by resume, its file check is saved in meta.json marked died: the one run()
 // saved if it got that far, else one taken now against the turn's baseline. Every later call
-// reuses it. Both reports are then (re)written from meta, so a call stopped between the save
-// and the reports finishes them on the next. Returns the meta.
+// reuses it. Both reports are then (re)written from meta and the turn's saved events (Codex's
+// errors survive if run() got as far as saving them), so a call stopped between the save and the
+// reports finishes them on the next. Returns the meta.
 function recordDeath(outdir, meta) {
   const n = meta.turns;
   const prior = (meta.audit || []).find((t) => t.turn === n && !t.legacy);
   const recorded = Boolean(prior?.died);
   const next = recorded ? meta : withDeadTurn(meta, prior ? prior.lines : checkTurn(outdir, meta, n));
   if (!recorded) saveMeta(outdir, next);
-  publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, '');
+  const events = path.join(outdir, `events-${n}.jsonl`);
+  publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, fs.existsSync(events) ? read(events) : '');
   return next;
 }
 
@@ -389,16 +407,16 @@ function importLegacy(meta, text, lastDone) {
 }
 
 // Adopts such a run before wait or resume replaces anything: report.md is copied to
-// report-legacy.md once, the import always reads that copy (report.md may have been rewritten
-// since a stopped attempt), and meta.json is saved last. A run with no report.md and no copy
-// (no turn of it has finished) has nothing to adopt.
+// report-legacy.md once, atomically (so an archive that exists is whole), the import always
+// reads that copy (report.md may have been rewritten since a stopped attempt), and meta.json is
+// saved last. A run with no report.md and no copy (no turn of it finished) has nothing to adopt.
 function adoptLegacy(outdir, meta, lastDone) {
   if (Array.isArray(meta.audit)) return meta;
   const current = path.join(outdir, 'report.md');
   const archive = path.join(outdir, 'report-legacy.md');
   if (!fs.existsSync(archive)) {
     if (!fs.existsSync(current)) return meta;
-    fs.copyFileSync(current, archive);
+    writeAtomic(archive, read(current));
   }
   const next = importLegacy(meta, read(archive), lastDone);
   saveMeta(outdir, next);
@@ -409,22 +427,45 @@ function adoptLegacy(outdir, meta, lastDone) {
 // write (wait would otherwise take the previous, dead pid for this turn's), and any grant merged.
 const nextTurn = (meta, added, hasStubFn, pid) => mergeGrant({ ...meta, turns: meta.turns + 1, pid }, added, hasStubFn);
 
-function wait(outdir, seconds) {
+// Where turn `want` stands (the current turn when `want` is undefined): `pending` when it hasn't
+// been published yet (no meta.json, as at the very start, or meta.json still on an earlier turn,
+// as while a resume takes its snapshot), `running`, `done`, or `died`. A later turn in meta.json
+// means `want` is over, and its own audit entry says how it ended.
+function turnState(outdir, want) {
+  const metaFile = path.join(outdir, 'meta.json');
+  if (!fs.existsSync(metaFile)) return { status: 'pending', n: want ?? 0 };
+  const { meta, done, died } = runState(outdir);
+  const n = want ?? meta.turns;
+  if (meta.turns < n) return { meta, n, status: 'pending' };
+  if (meta.turns > n) return { meta, n, over: true, status: (meta.audit || []).some((t) => t.turn === n && t.died) ? 'died' : 'done' };
+  return { meta, n, status: done ? 'done' : died ? 'died' : 'running' };
+}
+
+function wait(outdir, seconds, want) {
   const deadline = Date.now() + seconds * 1000;
-  let state = runState(outdir);
-  while (!state.done && !state.died && Date.now() < deadline) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
-    state = runState(outdir);
+  let state = turnState(outdir, want);
+  while ((state.status === 'pending' || state.status === 'running') && Date.now() < deadline) {
+    sleep(1000);
+    state = turnState(outdir, want);
   }
-  const { meta } = state;
-  if (state.died) {
-    recordDeath(outdir, adoptLegacy(outdir, meta, false));
-    process.stdout.write(`${meta.briefId}: died (turn ${meta.turns}; pid ${meta.pid} gone, no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n`);
-    process.stdout.write(read(path.join(outdir, `report-${meta.turns}.md`)) + '\n');
+  const { meta, n } = state;
+  const id = meta?.briefId || path.basename(path.resolve(outdir, '..'));
+  const turnReport = () => {
+    const own = path.join(outdir, `report-${n}.md`);
+    return read(fs.existsSync(own) ? own : path.join(outdir, 'report.md'));
+  };
+  if (state.status === 'pending') {
+    process.stdout.write(`${id}: turn ${n} hasn't started (${meta ? `the run is at turn ${meta.turns}` : 'no meta.json yet'}); call wait again\n`);
+    process.exit(3);
+  }
+  if (state.status === 'running') { process.stdout.write(`${id}: still running (turn ${n})\n`); process.exit(3); }
+  if (state.status === 'died') {
+    if (!state.over) recordDeath(outdir, adoptLegacy(outdir, meta, false));
+    process.stdout.write(`${id}: died (turn ${n}; its process was gone with no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n`);
+    process.stdout.write(turnReport() + '\n');
     process.exit(4);
   }
-  if (!state.done) { process.stdout.write(`${meta.briefId}: still running (turn ${meta.turns})\n`); process.exit(3); }
-  process.stdout.write(read(path.join(outdir, 'report.md')) + '\n');
+  process.stdout.write(turnReport() + '\n');
 }
 
 // One repo-relative path per line, slashes forward.
@@ -456,11 +497,12 @@ if (cmd === '--required') {
   const allowed = parseList(read(allowedFile));
   const briefId = (brief.match(/Brief\s+([TI]-[\w.-]+)/) || [])[1] || path.basename(outdir);
   const stubbed = allowed.filter(hasStub);
-  // The baseline first, then meta.json with this wrapper's pid, so wait never sees a turn without one.
+  // The baseline and the prompt first, then meta.json with this wrapper's pid: until meta.json
+  // exists, wait reports turn 0 as not started, and from then on it has a pid to watch.
   writeAtomic(path.join(outdir, 'before.json'), JSON.stringify(snapshot()));
+  writeAtomic(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed, readDocs(role)));
   saveMeta(outdir, { briefId, role, workstream, model, effort, tier, allowed, stubbed, turns: 0, pid: process.pid });
-  fs.writeFileSync(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed, readDocs(role)));
-  process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}"\n`);
+  process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}" 540 0\n`);
   launch(outdir, 'start', codexJs);
 } else if (cmd === 'resume') {
   const [outdir, messageFile, addedFile] = a;
@@ -480,10 +522,12 @@ if (cmd === '--required') {
   writeAtomic(path.join(outdir, `before-${meta.turns}.json`), JSON.stringify(snapshot()));
   writeAtomic(path.join(outdir, `message-${meta.turns}.md`), resumePrompt(read(messageFile), added));
   saveMeta(outdir, meta);
-  process.stdout.write(`${meta.briefId}: resumed (turn ${meta.turns})\n`);
+  process.stdout.write(`${meta.briefId}: resumed (turn ${meta.turns}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}" 540 ${meta.turns}\n`);
   launch(outdir, 'resume', codexJs);
 } else if (cmd === 'wait') {
-  wait(a[0], Number(a[1] || 540));
+  const [outdir, secondsArg, turnArg] = a;
+  if (!outdir || (turnArg !== undefined && !/^\d+$/.test(turnArg))) die('usage: wait <outdir> [seconds=540] [turn]');
+  wait(outdir, Number(secondsArg || 540), turnArg === undefined ? undefined : Number(turnArg));
 } else {
   die('usage: start | wait | resume (see the header of this file)');
 }

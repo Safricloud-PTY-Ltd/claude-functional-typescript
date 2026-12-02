@@ -534,6 +534,63 @@ test("a resumed turn carries the new wrapper's pid from its first write, so wait
   assert.deepEqual(meta.grants, [{ turn: 2, files: [HELPER] }]);
 });
 
+// ---- concurrent waits, and what each write leaves on disk ----
+
+test('a wait for turn 1 started before the resume publishes it waits for turn 1, not the finished turn 0', async (t) => {
+  const audit = [{ turn: 0, lines: [] }];
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit });
+  fs.writeFileSync(path.join(run, 'report.md'), 'turn 0: NEEDS roundMinor');
+  fs.writeFileSync(path.join(run, 'report-0.md'), 'turn 0: NEEDS roundMinor');
+  const { spawn } = require('node:child_process');
+  const waiter = spawn(process.execPath, [SCRIPT, 'wait', run, '60', '1'], { env: cliEnv(env) });
+  let out = '';
+  waiter.stdout.on('data', (d) => { out += d; });
+  const exited = new Promise((resolve) => waiter.on('exit', resolve));
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  assert.equal(waiter.exitCode, null, `the waiter returned before turn 1 existed: ${out}`);
+  const r = cli(['resume', run, file('answer.md', 'Use roundMinor.')], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(await exited, 0, out);
+  assert.match(out, /— turn 1, codex exit 0/);
+  assert.equal(out.includes('turn 0: NEEDS'), false);
+});
+
+test('a wait on a run whose meta.json does not exist yet reports it not started, rather than failing', (t) => {
+  const { dir, env } = fakeRun(t);
+  const run = path.join(dir, 'run');
+  const w = cli(['wait', run, '1', '0'], env);
+  assert.equal(w.status, 3, w.stderr);
+  assert.match(w.stdout, /hasn't started/);
+});
+
+test('every file the wrapper writes is published whole: writeFileSync only inside writeAtomic, and no copyFileSync', () => {
+  const source = fs.readFileSync(SCRIPT, 'utf8');
+  assert.equal(source.match(/\bwriteFileSync\(/g).length, 1);
+  assert.match(source, /function writeAtomic[^]*?writeFileSync\(tmp/);
+  assert.equal(/\bcopyFileSync\(/.test(source), false);
+});
+
+test("a grant to a run from main's wrapper is checked for @stub, while its original allowed files keep the old leniency", () => {
+  const unmarked = `${SRC}/unmarked.ts`;
+  const meta = mergeGrant({ role: 'implementor', allowed: [A], turns: 1 }, [HELPER, unmarked], (f) => f === HELPER);
+  const run = { existedBefore: () => true, stubbed: meta.stubbed };
+  assert.equal(guardRefusal('implementor', A, 'modified', run), undefined);
+  assert.equal(guardRefusal('implementor', HELPER, 'modified', run), undefined);
+  assert.match(guardRefusal('implementor', unmarked, 'modified', run), /no @stub marker/);
+});
+
+test("a turn that died after saving its events is published with them: Codex's errors and a dropped speed survive", (t) => {
+  const warning = 'Configured service tier `turbo` is not advertised as supported for model `gpt-6.2-astra` and will be omitted from requests.';
+  const audit = [{ turn: 0, lines: [] }];
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: 'priority', threadId: 't1', turns: 1, pid: deadPid(), audit });
+  fs.rmSync(path.join(run, 'exit-1'));
+  fs.writeFileSync(path.join(run, 'events-1.jsonl'), `${JSON.stringify({ type: 'item.completed', item: { type: 'error', message: warning } })}\n`);
+  const w = cli(['wait', run, '30', '1'], env);
+  assert.equal(w.status, 4, w.stderr);
+  assert.match(w.stdout, /priority \(dropped by Codex; see errors\)/);
+  assert.ok(w.stdout.includes(`## Codex errors\n- ${warning}`), w.stdout);
+});
+
 test("resuming a run from main's on-disk format archives its report and keeps its file check in later reports", (t) => {
   const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 0, threadId: 't1' };
   const { run, file, env } = fakeRun(t, legacyMeta);
