@@ -114,7 +114,8 @@ draw.
   `shared` (enforced).
 - A module never imports its own barrel (enforced). Barrels import nothing from outside
   their own directory (enforced).
-- `core/` never imports `shell/` or `app/`; `shell/` may import its domain's `core/`
+- `core/` never imports `shell/` or `app/`, nor reaches either at run time through another
+  module's barrel (a type through a barrel is fine); `shell/` may import its domain's `core/`
   barrel; `app/` may import anything in its package; nothing outside a package's `src/app/`
   imports it (enforced).
 - `import type { ... }` for types. No default exports. No circular imports (enforced).
@@ -180,8 +181,9 @@ Result (enforced by `eslint-plugin-neverthrow`).
 - `toUnexpected` takes any thrown value and never throws itself. It returns a frozen
   `{ kind: 'Unexpected', message, cause }`. `message` describes the cause without calling
   any of its conversion methods: `"Error: boom"` for `new Error('boom')`, `String(cause)` for
-  a primitive, `"non-Error object"` for an object with no string `message`. `cause` is the
-  value itself, neither copied nor frozen. `JSON.stringify` gives `{"kind":"Unexpected",
+  a primitive, `"non-Error object"` for an object with no string `message`. It is cut to
+  10,000 characters, ending `" ... [truncated from <n> characters]"` when longer. `cause` is
+  the value itself, neither copied nor frozen. `JSON.stringify` gives `{"kind":"Unexpected",
   "message":…}`: the cause and its stack never reach a log line or a response by accident.
   Log the message; inspect the cause when debugging.
 - No `try`/`catch` in core. No `throw` anywhere except `packages/shared/src/stub.ts` and

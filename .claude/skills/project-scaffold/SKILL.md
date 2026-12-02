@@ -25,6 +25,7 @@ package versions (see "Versions" below); copy them as they are, then adjust with
 | JSDoc on every export, `@param`/`@returns` described, no types in JSDoc, `@errors` allowed                                                                                                                                                                                                                                                             | `eslint-plugin-jsdoc`                                                                      |
 | Relative imports carry `.ts`; no cycles; no default exports                                                                                                                                                                                                                                                                                            | `eslint-plugin-import-x`                                                                   |
 | Every directory in a package's `src/` is a module entered only through its `index.ts`, at every depth ≤5 (unimported test files included); no own-barrel imports; barrels only re-export; `core/` never imports `shell/`/`app/`; `core/` imports nothing from outside its package's `src/` but neverthrow and `#shared`, type-only imports included, and its tests and `test-support/` add only vitest and fast-check; neither `core/` nor `shell/` imports a `ui/`; `shared` is a leaf; a package imports no other package but `shared`, and that only through its barrel; nothing imports a package's `src/app/`; no cycles, orphans, or unresolvable imports; prod never imports tests or `test-support/` | `.dependency-cruiser.cjs`                                                                  |
+| `core/` reaches no `shell/` or `app/` module at run time, through barrels included (type-only imports aside)                                                                                                                                                                                                                                           | `.dependency-cruiser.runtime.cjs`, the second pass of `pnpm deps`                          |
 | A barrel declares nothing: no type, no const, no import-then-export                                                                                                                                                                                                                                                                                    | `no-restricted-syntax` on `packages/*/src/**/index.{ts,tsx}`                                |
 | `test-support/` is test code                                                                                                                                                                                                                                                                                                                           | ESLint's Tests override, coverage's and Stryker's excludes, dependency-cruiser             |
 | No contract left unimplemented                                                                                                                                                                                                                                                                                                                         | `pnpm no-stubs` (`git grep` for `@stub` under `packages/`), the last step of `pnpm check`  |
@@ -72,11 +73,12 @@ package versions (see "Versions" below); copy them as they are, then adjust with
    `allowBuilds` as `false` (its binary is an optional dependency; the script only validates),
    and drizzle-kit's old `@esbuild-kit/core-utils` esbuild is already overridden.
 
-3. Run `pnpm check` and `pnpm coverage`. On the starter tree both pass, with six test files
-   in `packages/shared/src/` (`errors.test.ts` and `describeCause.test.ts`; `index.test.ts`,
-   the barrel's acceptance test that every module has, and `test-support/index.test.ts`,
-   its builder module's; and the type tests `brand.test-d.ts` and `index.test-d.ts`), 82
-   tests, and an empty domain list. Knip prints configuration hints and exits 0: `lefthook`
+3. Run `pnpm check` and `pnpm coverage`. On the starter tree both pass, with seven test files
+   in `packages/shared/src/` (`errors.test.ts`, `describeCause.test.ts` and
+   `boundMessage.test.ts`; `index.test.ts`, the barrel's acceptance test that every module
+   has, and `test-support/index.test.ts`, its builder module's; and the type tests
+   `brand.test-d.ts` and `index.test-d.ts`), 104 tests, and an empty domain list. Coverage adds
+   the two slow tests, `errors.slow.test.ts` and `boundMessage.slow.test.ts`. Knip prints configuration hints and exits 0: `lefthook`
    (see Versions) and `packages/app`'s entry patterns, which match nothing until its first
    domain. If a step fails here, the environment differs from the validated one; fix the
    environment before touching the configs.
@@ -93,16 +95,16 @@ comment saying which contribution turns it back to `error`.
 
 A project bootstrapped before 2026-12-02 gets this skill with a `--force` upgrade, but not the
 configs it describes. To take that day's fixes, copy from `assets/`:
-- `.dependency-cruiser.cjs` and `eslint.config.js` whole, then put back the project's own
-  additions (a react-hooks block, say);
-- in `package.json`, `engines`, `deps:graph`, `no-stubs` and `check`;
+- `.dependency-cruiser.cjs`, `.dependency-cruiser.runtime.cjs` and `eslint.config.js` whole,
+  then put back the project's own additions (a react-hooks block, say);
+- in `package.json`, `engines`, `deps`, `deps:graph`, `no-stubs` and `check`;
 - in `knip.json`, the `ignoreIssues` line, only for a package that doesn't yet import
   through both `#shared` and `#<domain>`; first remove any knip pin and its Dependabot
   `ignore`, because knip before 6.45 refuses the line;
 - `stryker.config.json`'s `test-support` exclude and `vitest.config.ts`'s `main.{ts,tsx}`;
 - `dependabot.yml`'s `@types/node` ignore, with `pnpm add -Dw @types/node@^24`;
-- from `packages/shared/src/`: `errors.ts`, `describeCause.ts`, `stub.ts`, `errors.test.ts`,
-  `describeCause.test.ts`, `index.test.ts` and `test-support/`.
+- from `packages/shared/src/`: `errors.ts`, `describeCause.ts`, `boundMessage.ts`, `stub.ts`,
+  their normal and slow tests, `index.test.ts` and `test-support/`.
 
 `Unexpected` gained an enumerable `message`, so code that built one as a literal no longer
 typechecks, and a test that compared one to `{ kind, cause }` (the old starter's did) fails.
@@ -165,10 +167,17 @@ typechecks, and a test that compared one to `{ kind, cause }` (the old starter's
   (claude-functional-typescript#32, claude-functional-typescript#29). Under `core/`, its own
   rule lets tests and builders
   add vitest and fast-check and nothing else.
-- **`core/` is matched below `src/`.** The core rules' paths are
-  `^(packages/[^/]+/src)/(core|.*/core)/`, so a workspace package named `core` isn't taken
-  for functional core. Production core's rule checks every edge by where it lands, so a
-  relative import out of `src/` and a type-only import of any package both fail.
+- **Layers are matched below `src/`.** `layer(name)` in `.dependency-cruiser.cjs` is
+  `^(packages/[^/]+/src)/(?:name/|.*/name/)`, for `core`, `shell`, `ui` and `test-support`, so
+  a workspace package named `core` isn't taken for functional core. Production core's rule
+  checks every edge by where it lands, so a relative import out of `src/` and a type-only
+  import of any package both fail.
+- **A second dependency-cruiser pass checks what core reaches at run time.** `core-is-pure`
+  sees direct imports only, and a domain's barrel may re-export its shell, so core could call
+  I/O through `#queues`. `.dependency-cruiser.runtime.cjs` drops type-only edges
+  (`tsPreCompilationDeps: false`) and fails any core module from which a `shell/` or `app/`
+  module is reachable; `pnpm deps` runs it after the main config, which keeps type-only edges
+  because its own rules need them. Found by review downstream (genesys-userconfig-editor#2).
 - **Three test suites, chosen by vitest mode.** Each package's `vitest.config.ts` is a function
   of the mode. With none it runs the normal suite: every `*.test.{ts,tsx}` except the next two.
   `--mode slow` runs only `*.slow.test.{ts,tsx}`, `--mode perf` only `*.perf.test.{ts,tsx}`,
@@ -357,8 +366,10 @@ dependency-cruiser 18.9.0, knip 6.49.0, prettier 3.10.1, Stryker 10.1.1, neverth
 zod 4.6.7.
 - The unchanged assets reproduced claude-functional-typescript#43: `pnpm check` exited 1 at
   knip ("Unused subpaths (2)").
-- The changed starter tree: `pnpm check` exit 0 (6 test files, 82 tests, depcruise over 22
-  modules); `pnpm coverage` 100%; `pnpm mutation` 100 (62 mutants, none in `test-support/`).
+- The changed starter tree, with `packages/shared/src/` ported from genesys-userconfig-editor#2
+  at `60e4c2e` (every file's git blob SHA matched): `pnpm check` exit 0 (7 test files, 104
+  tests, both dependency-cruiser passes over 26 modules); `pnpm test:slow` 2 tests in 2 s;
+  `pnpm coverage` 106 tests, 100%; `pnpm mutation` 100 (82 mutants, none in `test-support/`).
   With the old `mutate` list Stryker took 40 mutants from `test-support/anyCause.ts`, 7 of
   which survived, and shared's score fell to 93.
 - dependency-cruiser, each rule shown both ways on planted files. The new rules refused, in
@@ -369,7 +380,9 @@ zod 4.6.7.
   type-only), `#shared`, `../types.ts`, core tests with vitest and fast-check, `ui/` importing
   `core/`, and `packages/core/src/shell/` importing `node:fs`. The old rules caught 2 of
   those 12 and refused the last. A built `packages/app/dist/` bundle: no-orphans with the old
-  config, excluded with the new.
+  config, excluded with the new. The runtime pass refused a core file calling another
+  domain's shell through `#queues` and passed the same import made type-only; the main config
+  passes both.
 - ESLint, both ways: the barrel rule refused `export type Money = number` in an `index.ts` and
   passed `export type { A } from`, `export type * from`, `export * as c from`,
   `export { d } from` and a comment. A recording fake in `test-support/` passed (the old
@@ -425,6 +438,7 @@ assets/
   vitest.config.ts           projects: packages/*; v8 coverage with thresholds across them
   knip.json                  one workspace per package
   .dependency-cruiser.cjs    architecture rules
+  .dependency-cruiser.runtime.cjs  what core reaches at run time; the second pass of pnpm deps
   lefthook.yml               pre-commit: prettier, eslint, typecheck (skipped while territories are live); pre-push: pnpm check (the normal test suite only)
   stryker.config.json
   gitignore                  copied to the root as .gitignore; includes .claude/locks/ and .claude/territories/
@@ -436,9 +450,11 @@ assets/
   packages/shared/vitest.config.ts  the shared project; the normal, slow and perf suites by mode; type tests off under Stryker
   packages/shared/src/{index,stub,brand,errors}.ts   the primitives the standards refer to
   packages/shared/src/describeCause.ts  Unexpected's message: any thrown value as text, never throwing (not exported)
-  packages/shared/src/{errors,describeCause}.test.ts  properties over any cause, named cases, both neverthrow mappers
+  packages/shared/src/boundMessage.ts   cuts that message to 10,000 characters, so its JSON can't throw (not exported)
+  packages/shared/src/{errors,describeCause,boundMessage}.test.ts  properties, named cases, both neverthrow mappers
+  packages/shared/src/{errors,boundMessage}.slow.test.ts  the limits at the engine's maximum string length
   packages/shared/src/test-support/   anyCause, the fast-check arbitrary of every thrown shape; its own index.test.ts
-                                      (ported from genesys-userconfig-editor#2 at 295c0c6, 2026-12-02)
+                                      (ported from genesys-userconfig-editor#2 at 60e4c2e, 2026-12-02)
   packages/shared/src/index.test.ts   the barrel's acceptance test; also pins that a module's
                                       own index.test.ts may import its barrel (no-own-barrel exempts it)
   packages/shared/src/brand.test-d.ts  type tests for Brand's nominal separation (2026-10-31)
