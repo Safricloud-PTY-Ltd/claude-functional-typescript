@@ -33,6 +33,10 @@ Re-running is safe: existing files are kept, and the report tells you how many w
 Pass `--force` to pull in a newer version of the harness. It only ever touches the paths it
 installed, so your `packages/` is never at risk — but note that `CLAUDE.md` is one of those paths,
 and `--force` will overwrite the project description you filled in. Commit before you use it.
+A re-run without `--force` only adds files that are new, so it never upgrades the guards: the
+old `git-policy.cjs`, `guard-*.sh` and `settings.json` stay, and with them the old rules (for
+example, no PowerShell fence and no matcher for it). Take guard changes with `--force`, then
+restore your `CLAUDE.md` settings and description from git.
 
 Requires **Node 24+**. The command has no dependencies and no build step, so it runs in a
 few seconds.
