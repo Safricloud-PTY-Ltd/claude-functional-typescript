@@ -27,7 +27,7 @@
 //   node .claude/hooks/designer-policy.cjs --check < <file holding the one command>
 'use strict';
 const path = require('node:path');
-const { fromShell } = require('./territory.cjs');
+const { fromShell, repoRelative } = require('./territory.cjs');
 
 const SCRIPT = ['.claude', 'skills', 'design-preview', 'render.cjs'];
 const PARSER = ['.claude', 'skills', 'design-preview', 'args.cjs'];
@@ -73,8 +73,10 @@ function designerRefusal(command, tokens, cwd, root) {
   const words = tokens.map((t) => t.word);
   if (words.length > 0 && !tokens[0].quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) return why('an environment variable in front of the command');
   if (words[0] !== 'node' || words.length < 2) return why(`\`${words.slice(0, 2).join(' ')}\` is not that command`);
-  const script = path.resolve(fromShell(cwd), fromShell(words[1]));
-  if (!same(script, path.resolve(fromShell(root), ...SCRIPT))) return why(`${words[1]} is not this project's render script`);
+  // Both sides canonical (symlinks, .., 8.3 names): the cwd a process reports is the physical
+  // path (/private/var/... on macOS), while the project directory comes as it was given.
+  const script = repoRelative(root, words[1], cwd);
+  if (script === null || !same(script, SCRIPT.join('/'))) return why(`${words[1]} is not this project's render script`);
   const args = words.slice(2);
   if (args.some((w) => /^--out(=|$)/.test(w))) return why('--out: shots go to the default folder, so no --out');
   const parser = loadParser(root);

@@ -6,22 +6,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const support = require('./test-support.cjs');
 
-const HOOKS = ['git-policy.cjs', 'gh-policy.cjs', 'designer-policy.cjs', 'worker-policy.cjs', 'territory.cjs'];
-const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-policy-test-'));
-test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
-fs.mkdirSync(path.join(ROOT, '.claude', 'hooks'), { recursive: true });
-HOOKS.forEach((f) => fs.copyFileSync(path.join(__dirname, f), path.join(ROOT, '.claude', 'hooks', f)));
+const ROOT = support.makeProject(test.after, { prefix: 'worker-policy-test-' });
 fs.mkdirSync(path.join(ROOT, 'packages', 'app', 'src'), { recursive: true });
 
-const ask = (who, command, tool = 'Bash') => spawnSync('node', [path.join(ROOT, '.claude', 'hooks', 'git-policy.cjs')], {
-  input: JSON.stringify({ tool_name: tool, tool_input: { command }, cwd: ROOT, agent_id: `a-${who}`, agent_type: who }),
-  env: { ...process.env, CLAUDE_PROJECT_DIR: ROOT },
-  encoding: 'utf8',
-});
+// The hook's input for `who` running `command` through `tool`, as the harness sends it.
+const ask = (who, command, tool = 'Bash') => support.ask(ROOT, who, command, { tool });
 const F = 'packages/app/src/orders/core/pricing/lineTotal';
 
 test('the validation and reads the agent files and briefs name are allowed', () => {

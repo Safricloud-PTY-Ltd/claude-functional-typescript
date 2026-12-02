@@ -163,16 +163,39 @@ function apiRefusal(args) {
   return null;
 }
 
-// --web, or a short-flag cluster holding -w, opens a browser on the owner's screen.
-const opensBrowser = (w) => /^--web(=|$)/.test(w) || /^-[A-Za-z]*w/.test(w);
+// The short flags that take a value, per read (gh 2.89's source): in a cluster, the first of them
+// takes the rest of the word as its value, so `gh issue list -lworkflow` is --label workflow, not
+// -w. Every read also has -R (repo) and, through its JSON flags, -q and -t, except auth status,
+// where -t is --show-token. A letter not listed is read as a flag, so a letter this table misses
+// can only refuse a read, never let a -w through.
+const VALUE_SHORTS = {
+  'agent-task list': 'L', 'auth status': 'h', 'codespace list': 'Lou', 'extension list': 'L', 'gist list': 'L',
+  'gist view': 'f', 'issue list': 'ALSalms', 'label list': 'LS', 'pr checks': 'i', 'pr diff': 'e', 'pr list': 'ABHLSals',
+  'project list': 'L', 'project item-list': 'L', 'project field-list': 'L', 'release list': 'LO', 'repo list': 'Ll',
+  'repo view': 'b', 'ruleset list': 'Lo', 'ruleset view': 'o', 'run list': 'Lbcesuw', 'run view': 'aj',
+  'search code': 'L', 'search commits': 'L', 'search issues': 'L', 'search prs': 'BHL', 'search repos': 'L',
+  'secret list': 'aeo', 'workflow list': 'L', 'workflow view': 'r', 'variable list': 'eo',
+};
+const valueShorts = (name) => (VALUE_SHORTS[name] ?? '') + (name === 'auth status' ? 'R' : 'Rqt');
+
+// The flag letters a word sets: a single-dash cluster's letters up to the first that takes a value.
+function shortFlags(word, values) {
+  if (!/^-[^-]/.test(word)) return '';
+  const letters = [...word.slice(1)];
+  const end = letters.findIndex((c) => values.includes(c));
+  return (end < 0 ? letters : letters.slice(0, end)).join('');
+}
 
 function readRefusal(words) {
   const path = commandPath(words);
   const name = path.join(' ');
   if (!READS.has(name)) return null;
   const args = words.slice(path.length);
-  if (args.some(opensBrowser)) return `\`gh ${name}\` with --web (or a -w in a flag cluster) opens a browser; read the output instead. Spell other flags long.`;
-  if (name === 'auth status' && args.some((w) => /^--show-token(=|$)/.test(w) || /^-[A-Za-z]*t/.test(w))) return '`gh auth status --show-token` prints the token into the transcript.';
+  const values = valueShorts(name);
+  const sets = (letter, long) => args.some((w) => new RegExp(`^--${long}(=|$)`).test(w) || shortFlags(w, values).includes(letter));
+  // --web opens a browser on the owner's screen; under run list, -w is --workflow, a value.
+  if (sets('w', 'web')) return `\`gh ${name}\` with --web (or -w) opens a browser; read the output instead.`;
+  if (name === 'auth status' && sets('t', 'show-token')) return '`gh auth status --show-token` prints the token into the transcript.';
   return '';
 }
 

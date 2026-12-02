@@ -10,33 +10,21 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const support = require('./test-support.cjs');
 
-const HOOKS = ['guard-git.sh', 'git-policy.cjs', 'gh-policy.cjs', 'designer-policy.cjs', 'worker-policy.cjs', 'territory.cjs'];
+const { HOOKS, ARGS } = support;
 const SCRIPT = '.claude/skills/design-preview/render.cjs';
 // A no-break space, built from its code so the source stays plain ASCII.
 const NBSP = String.fromCharCode(0xa0);
 
 // A fake project: the hooks under .claude/hooks, run from CLAUDE_PROJECT_DIR as in a session.
-const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'git-policy-test-'));
-test.after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
-fs.mkdirSync(path.join(ROOT, '.claude', 'hooks'), { recursive: true });
-HOOKS.forEach((f) => fs.copyFileSync(path.join(__dirname, f), path.join(ROOT, '.claude', 'hooks', f)));
-// The render script's parser, which the designer's fence reads its arguments with.
-const ARGS = path.join(__dirname, '..', 'skills', 'design-preview', 'args.cjs');
-fs.mkdirSync(path.join(ROOT, '.claude', 'skills', 'design-preview'), { recursive: true });
-fs.copyFileSync(ARGS, path.join(ROOT, '.claude', 'skills', 'design-preview', 'args.cjs'));
+const ROOT = support.makeProject(test.after, { prefix: 'git-policy-test-' });
 const DESIGN = path.join(ROOT, 'contributions', 'in-progress', '2026-12-02-x', 'design');
 fs.mkdirSync(DESIGN, { recursive: true });
 
-// Runs the policy for one command. `who` is an agent type, or 'main' for the main session.
-function ask(who, command, { cwd = ROOT, id = `a-${who}`, through = 'node', tool = 'Bash', root = ROOT } = {}) {
-  const input = { session_id: 's', hook_event_name: 'PreToolUse', tool_name: tool, tool_input: { command }, cwd };
-  if (who !== 'main') Object.assign(input, { agent_type: who }, id ? { agent_id: id } : {});
-  const [cmd, args] = through === 'bash'
-    ? ['bash', [path.join(root, '.claude', 'hooks', 'guard-git.sh')]]
-    : ['node', [path.join(root, '.claude', 'hooks', 'git-policy.cjs')]];
-  return spawnSync(cmd, args, { input: JSON.stringify(input), env: { ...process.env, CLAUDE_PROJECT_DIR: root }, encoding: 'utf8' });
-}
+// Runs the policy for one command. `who` is an agent type, or 'main' for the main session. The
+// project is ROOT unless `root` names another, and the cwd is ROOT unless `cwd` does.
+const ask = (who, command, { root = ROOT, ...options } = {}) => support.ask(root, who, command, { cwd: ROOT, ...options });
 const allowed = (r, what) => assert.equal(r.status, 0, `${what}: ${r.stderr}`);
 function refused(r, pattern, what) {
   assert.equal(r.status, 2, `${what} was allowed`);
@@ -114,6 +102,20 @@ test('commands that change GitHub, run another program or open a browser stay re
     refused(ask('architect', command), /opens a browser/, command);
   }
   for (const command of ['gh auth status --show-token', 'gh auth status -t', 'gh auth status -at']) {
+    refused(ask('architect', command), /prints the token/, command);
+  }
+});
+
+test('a short flag that takes a value takes the rest of its cluster: -lworkflow is a label, not -w', () => {
+  for (const command of ['gh issue list -lworkflow --limit 1 --json number', 'gh pr list -Swip', 'gh issue list -Lw', 'gh run list -wbuild',
+    'gh run list -w build', 'gh repo view -bwip', 'gh pr view 3 -Rowner/wiki', 'gh issue view 3 --json title -tw', 'gh issue list -qw',
+    'gh auth status -hgithub.com', 'gh auth status -ah tenant.ghe.com']) {
+    allowed(ask('architect', command), command);
+  }
+  for (const command of ['gh issue list -w', 'gh issue list -wlbug', 'gh issue view 3 -cw', 'gh pr view 3 -cwR o/r', 'gh workflow view ci -yw']) {
+    refused(ask('architect', command), /opens a browser/, command);
+  }
+  for (const command of ['gh auth status -t', 'gh auth status -at', 'gh auth status -ath github.com']) {
     refused(ask('architect', command), /prints the token/, command);
   }
 });
@@ -257,10 +259,7 @@ test('#41: the fence and the render script read the same page from the same word
 });
 
 test('#41: without the render script\'s parser the fence refuses every command', (t) => {
-  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'git-policy-noparser-'));
-  t.after(() => fs.rmSync(bare, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(bare, '.claude', 'hooks'), { recursive: true });
-  HOOKS.forEach((f) => fs.copyFileSync(path.join(__dirname, f), path.join(bare, '.claude', 'hooks', f)));
+  const bare = support.makeProject((fn) => t.after(fn), { prefix: 'git-policy-noparser-', parser: false });
   refused(ask('designer', `${render} ${page}`, { root: bare, cwd: bare }), /args\.cjs, could not be loaded/, 'no parser');
 });
 
@@ -278,6 +277,33 @@ test('#41: the main session checks a command a designer hands it with designer-p
     assert.match(r.stderr, /^designer-policy: the designer runs one command in Bash/, command);
   }
   assert.equal(check(`${render} ${page}`, []).status, 1, 'no --check');
+});
+
+// The cwd a process reports is the physical path (on macOS the temp folder is /private/var/...,
+// reached through /var), while the project directory comes as it was given. Both spellings of
+// one folder must name the same render script, in the hook and in --check.
+test('#41: a project reached through a symlink: either spelling of it names the same script', (t) => {
+  const real = support.makeProject((fn) => t.after(fn), { prefix: 'git-policy-real-' });
+  const link = path.join(os.tmpdir(), `git-policy-link-${process.pid}-${Date.now()}`);
+  try {
+    fs.symlinkSync(real, link, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (e) {
+    t.skip(`can't make a symlink or junction here (${e.code}), so this case is not run`);
+    return;
+  }
+  // The link alone, never through it: a junction is removed with rmdir, a symlink with unlink.
+  t.after(() => { try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); } });
+  const command = `${render} ${page}`;
+  const check = (root, cwd) => spawnSync('node', [path.join(real, '.claude', 'hooks', 'designer-policy.cjs'), '--check'], {
+    input: command, cwd, env: { ...process.env, CLAUDE_PROJECT_DIR: root }, encoding: 'utf8',
+  });
+  for (const [root, cwd] of [[link, real], [real, link], [link, link]]) {
+    const r = check(root, cwd);
+    assert.equal(r.status, 0, `--check, project ${root}, cwd ${cwd}: ${r.stderr}`);
+    allowed(ask('designer', command, { root, cwd }), `hook, project ${root}, cwd ${cwd}`);
+  }
+  // A different script is still refused, whichever spelling.
+  refused(ask('designer', `node ${page} x`, { root: link, cwd: real }), /is not this project's render script/, 'another script');
 });
 
 test('a space bash doesn\'t split on, or a control character, outside quotes is refused in every fence', () => {
