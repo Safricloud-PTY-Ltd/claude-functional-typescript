@@ -9,8 +9,8 @@
 //   --themes light,dark   prefers-color-scheme values (default light,dark)
 //   --eval <js>           run in the page after load and before the shot, to pick a screen
 //                         or a state, e.g. --eval "document.querySelector('#screen').value='admin'"
-//   --label <name>        added to the file names, to tell states apart (default: none; an
-//                         --eval without a label adds 6 hex of its code instead)
+//   --label <name>        added to the file names, to tell states apart: 1 to 100 letters,
+//                         digits, - or _ (default: none)
 //   --full                capture the whole page as viewport-height tiles (at most 8), not
 //                         only the first screenful
 //   --wait <ms>           settle time after load and after --eval (default 400)
@@ -59,7 +59,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const { parseArgs, isUrl, isLocalPage } = require('./args.cjs');
-const { privateFolder, profileRoot, makeProfile, markBrowser, sweepProfiles } = require('./profiles.cjs');
+const { isAlive, privateFolder, profileRoot, makeProfile, markBrowser, sweepProfiles } = require('./profiles.cjs');
 
 const STALE_PROFILE_MS = 60 * 60 * 1000;
 // How long a browser may take to answer at all. Not --timeout's business: a cold start on a
@@ -147,19 +147,28 @@ const shotsFolder = (page) => {
 
 const shortHash = (text, length) => createHash('sha256').update(text).digest('hex').slice(0, length);
 
-// A shot's file name, from every input that changes the picture besides the page: the label,
-// or, with --eval and no label, a short hash of the code (two states never share a name); an
-// explicit --height; the width, theme and tile. With the default height and no --eval, the
-// name is the page's, the width and the theme.
-const shotName = ({ base, label, eval: script, height }, width, theme, part) => [
-  base,
-  label,
-  label === undefined && script !== undefined ? `eval-${shortHash(script, 6)}` : undefined,
-  height === undefined ? undefined : `h${height}`,
-  width,
-  theme,
-  part,
-].filter((piece) => piece !== undefined && piece !== '').join('-');
+// The settings that can change a shot's picture, with their defaults. Everything else the
+// parser reads either can't change it or is in the name already: --timeout only decides
+// whether a call fails, and a shot is written only once its calls have finished, so the
+// picture doesn't depend on how long they were allowed (--wait is here: a page can change
+// while it settles); --out is the folder itself; --widths and --themes are each shot's
+// width and theme; --help renders nothing. The browser counts when DESIGN_BROWSER picks it.
+const PICTURE_DEFAULTS = Object.freeze({ label: undefined, eval: undefined, height: undefined, wait: 400, full: false, browser: undefined });
+
+// A shot's file name: `<page>[_<label>]-<width>-<theme>[-<hash>][-<tile>]`. Its identity is
+// the hash, 8 hex of the canonical (key-sorted) JSON of every picture setting that isn't its
+// default; with none, there is no hash. The rest is for people. So two different settings
+// can't share a name, a label can't pass for a generated part, and a new picture setting
+// joins the identity by joining PICTURE_DEFAULTS.
+const shotName = (base, options, { width, theme, part, browser }) => {
+  const settings = { ...options, browser };
+  const changed = Object.keys(PICTURE_DEFAULTS).sort()
+    .filter((key) => settings[key] !== undefined && settings[key] !== PICTURE_DEFAULTS[key])
+    .map((key) => [key, settings[key]]);
+  const hash = changed.length === 0 ? undefined : shortHash(JSON.stringify(changed), 8);
+  return [`${base}${options.label === undefined ? '' : `_${options.label}`}`, width, theme, hash, part]
+    .filter((piece) => piece !== undefined).join('-');
+};
 
 // The DevTools protocol over the browser's pipe: JSON messages ended by a NUL byte, written to
 // its fd 3 and read from its fd 4. Every call times out; the browser exiting fails them all.
@@ -247,7 +256,12 @@ const connectPipe = (child, stderrTail, defaultTimeoutMs) => {
     waiting.catch(() => {});
     return waiting;
   };
-  return { send, once, on: (listener) => listeners.add(listener) };
+  // on() returns a function that stops the listener.
+  const on = (listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  return { send, once, on };
 };
 
 const waitForExit = (child, ms) =>
@@ -398,16 +412,10 @@ const start = async (setup, onLaunch) => {
 const watchParent = (onGone) => {
   // process.ppid is read once at startup, not live, so the parent's own liveness is polled.
   const parent = process.ppid;
-  const isAlive = () => {
-    try {
-      process.kill(parent, 0);
-      return true;
-    } catch (error) {
-      return error.code === 'EPERM';
-    }
-  };
+  // No parent to watch (0, or 1 when started by init or as a container's first process).
+  if (!(parent > 1)) return () => {};
   const timer = setInterval(() => {
-    if (isAlive()) return;
+    if (isAlive(parent)) return;
     clearInterval(timer);
     onGone();
   }, PARENT_POLL_MS);
@@ -464,14 +472,40 @@ const describeOverflow = (measured) => {
 };
 
 // Opens a fresh tab and returns a send bound to it, and a close for it.
+// It also keeps the tab's main frame: the document it shows now (its loader, URL, and the URL
+// it couldn't load, if it is an error page), and whether it is loading, so a navigation an
+// --eval starts is followed to the document the shot will show.
 const openTab = async (cdp) => {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   const send = (method, params, timeoutMs) => cdp.send(method, params, { sessionId, timeoutMs });
+  const main = { frameId: undefined, loaderId: undefined, url: undefined, unreachable: undefined, loading: false };
+  const stop = cdp.on((message) => {
+    if (message.sessionId !== sessionId) return;
+    const { method, params } = message;
+    if (method === 'Page.frameNavigated' && !params.frame.parentId) {
+      Object.assign(main, { frameId: params.frame.id, loaderId: params.frame.loaderId, url: params.frame.url, unreachable: params.frame.unreachableUrl });
+    } else if (method === 'Page.frameStartedLoading' && (main.frameId === undefined || params.frameId === main.frameId)) {
+      main.loading = true;
+    } else if (method === 'Page.frameStoppedLoading' && params.frameId === main.frameId) {
+      main.loading = false;
+    }
+  });
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Network.enable');
-  return { send, sessionId, close: () => cdp.send('Target.closeTarget', { targetId }).catch(() => {}) };
+  const close = () => {
+    stop();
+    return cdp.send('Target.closeTarget', { targetId }).catch(() => {});
+  };
+  return { send, sessionId, main, close };
+};
+
+// Waits, up to timeoutMs, for the tab's main frame to finish a load it has started.
+const settleMainFrame = async (main, timeoutMs) => {
+  for (const end = Date.now() + timeoutMs; main.loading; await sleep(50)) {
+    if (Date.now() > end) throw new Error(`the page was still loading after ${timeoutMs / 1000}s`);
+  }
 };
 
 // Loads the page once per width and theme, puts it in its state, measures it, and writes the
@@ -523,6 +557,14 @@ const shootOne = async ({ cdp, tab, documentStatus }, { options, target, base, o
     });
     if (ran.exceptionDetails) throw new Error(`--eval threw: ${ran.exceptionDetails.exception?.description ?? ran.exceptionDetails.text}`);
     await sleep(options.wait);
+    // An --eval may have navigated (a click on a link, a location change): the shot is of the
+    // document the frame shows now, so it must have loaded, and not be an error.
+    await settleMainFrame(tab.main, options.timeout * 1000);
+    if (tab.main.loaderId !== navigation.loaderId) {
+      if (tab.main.unreachable) throw new Error(`--eval left the page at a page that could not be loaded: ${tab.main.unreachable}`);
+      const landed = documentStatus.get(tab.main.loaderId);
+      if (landed >= 400) throw new Error(`--eval left the page at ${tab.main.url}, which answered HTTP ${landed}`);
+    }
   }
   const measured = JSON.parse((await send('Runtime.evaluate', { expression: MEASURE, returnByValue: true })).result.value);
   const pages = Math.max(1, Math.ceil(measured.sh / height));
@@ -533,8 +575,9 @@ const shootOne = async ({ cdp, tab, documentStatus }, { options, target, base, o
       captureBeyondViewport: true,
       clip: { x: 0, y: tile * height, width, height, scale: 1 },
     });
-    const name = shotName({ base, label: options.label, eval: options.eval, height: options.height }, width, theme,
-      tiles > 1 ? `part${tile + 1}of${tiles}` : undefined);
+    const name = shotName(base, options, {
+      width, theme, part: tiles > 1 ? `part${tile + 1}of${tiles}` : undefined, browser: process.env.DESIGN_BROWSER || undefined,
+    });
     const file = path.join(outDir, `${name}.png`);
     fs.writeFileSync(file, Buffer.from(shot.data, 'base64'));
     console.log(`${file.split(path.sep).join('/')}  ${width}x${height} ${theme}, page height ${measured.sh}px${describeOverflow(measured)}`);

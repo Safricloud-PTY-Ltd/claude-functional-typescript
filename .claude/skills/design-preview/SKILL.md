@@ -31,7 +31,7 @@ themes after it: a page that keeps its state there opens in the state it was lef
 | `--height <px>` | Viewport height. Default 844 up to 600px wide, else 800. |
 | `--themes light,dark` | `prefers-color-scheme` values to render. |
 | `--eval "<js>"` | Runs in the page after load, before the shot. Use it to pick a screen or a state in a prototype that has several. JavaScript with a `$` in it goes in single quotes. |
-| `--label <name>` | Added to the file names, to tell states apart by a name you can read. Without it, an `--eval` adds a short hash of its code instead. |
+| `--label <name>` | Added to the file names, to tell states apart by a name you can read: 1 to 100 letters, digits, `-` or `_`. |
 | `--full` | The whole page as viewport-height tiles (at most 8), not just the first screenful. |
 | `--wait <ms>` | Settle time after load and after `--eval`. Default 400. |
 | `--timeout <s>` | The longest the page's load, an `--eval` or any other call while rendering may take before the run fails. Default 30, at most 120. The browser's start gets at least 90s whatever this says (a cold first start took 51s), and closing it takes up to 9s more. |
@@ -59,14 +59,18 @@ path. `<hash>` is 8 hex characters of where the page really is: its real path wi
 `file:` URL's `?query` and `#fragment`, or its URL. So two efforts' `option-a.html` never
 share a folder, and neither do two screens of one prototype picked by its URL.
 
-A shot is named `<page>[-<label>][-eval-<hash>][-h<height>]-<width>-<theme>[-partNofM].png`:
-every input that changes the picture is in the name. Without `--label`, an `--eval` adds 6
-hex of its code, so two states of a page never write one file; `--label` is still the
-readable way to tell them apart. Labels are made safe for a file name (`a b` and `a/b` both
-become `a-b`), so give different states different labels. The paths printed by a run are its
-shots; the folder may also hold older shots of the same page, from an earlier run with more
-widths. Two runs with exactly the same page and options at the same time write the same
-paths, so run them one after another.
+A shot is named `<page>[_<label>]-<width>-<theme>[-<hash>][-partNofM].png`. Its identity is
+`<hash>`: 8 hex of every setting that can change the picture and isn't at its default
+(`--label`, `--eval`, `--height`, `--wait`, `--full`, and `DESIGN_BROWSER`). A run with
+none of them changed has no hash. So two runs with different settings never write one file,
+whatever the label says; the rest of the name is for people, and `--label` is the readable
+way to tell states apart. Not in it: `--timeout` (it only decides whether a call fails, and a
+shot is written only once its calls have finished), `--out` (the folder itself), and
+`--widths` and `--themes` (each shot's own width and theme are in the name). A label is 1 to
+100 letters, digits, `-` or `_`, taken as given; anything else is refused, never rewritten.
+The paths printed by a run are its shots; the folder may also hold older shots of the same
+page, from an earlier run with more widths. Two runs with exactly the same page and settings
+at the same time write the same paths, so run them one after another.
 
 ## Reading the output
 

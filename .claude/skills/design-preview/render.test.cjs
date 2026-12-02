@@ -18,6 +18,7 @@ const {
   browserCandidates, findBrowser, pageName, shotsFolder, shotName, unsandboxedRefusal, UNSANDBOXED_ARGS, NO_BROWSER,
 } = require('./render.cjs');
 const { rootPath, PROFILE_PREFIX } = require('./profiles.cjs');
+const { parseArgs, MAX_LABEL } = require('./args.cjs');
 
 const SCRIPT = path.join(__dirname, 'render.cjs');
 const REQUIRE_BROWSER = process.env.DESIGN_PREVIEW_REQUIRE_BROWSER === '1';
@@ -131,15 +132,41 @@ describe('shotsFolder', () => {
 });
 
 describe('shotName', () => {
-  test('names every input that changes the picture: label, else the --eval, then --height, width, theme, tile', () => {
-    assert.equal(shotName({ base: 'p' }, 390, 'light'), 'p-390-light');
-    assert.equal(shotName({ base: 'p', label: 'tab2', eval: 'go(2)' }, 390, 'dark'), 'p-tab2-390-dark');
-    const one = shotName({ base: 'p', eval: 'go(1)' }, 390, 'light');
-    const two = shotName({ base: 'p', eval: 'go(2)' }, 390, 'light');
-    assert.match(one, /^p-eval-[0-9a-f]{6}-390-light$/);
-    assert.notEqual(one, two);
-    assert.equal(shotName({ base: 'p', height: 700 }, 390, 'light'), 'p-h700-390-light');
-    assert.equal(shotName({ base: 'p' }, 390, 'light', 'part2of3'), 'p-390-light-part2of3');
+  const parsed = (argv) => {
+    const result = parseArgs(['p.html', ...argv]);
+    assert.equal(result.ok, true, result.error);
+    return result.options;
+  };
+  const name = (argv, { width = 390, theme = 'light', part, browser } = {}) => shotName('p', parsed(argv), { width, theme, part, browser });
+
+  test('default settings give a readable name with no hash; a label is readable too', () => {
+    assert.equal(name([]), 'p-390-light');
+    assert.equal(name([], { part: 'part2of3' }), 'p-390-light-part2of3');
+    assert.match(name(['--label', 'tab2']), /^p_tab2-390-light-[0-9a-f]{8}$/);
+  });
+
+  test('the review\'s pairs differ: --wait 0 and 2000; --label h700 and --height 700', () => {
+    assert.notEqual(name(['--wait', '0']), name(['--wait', '2000']));
+    assert.notEqual(name(['--label', 'h700']), name(['--height', '700']));
+  });
+
+  test('changing any setting that can change the picture changes the name; --timeout and --out do not', () => {
+    const variants = [[], ['--label', 'a'], ['--label', 'b'], ['--label', 'a', '--wait', '0'], ['--eval', 'go(1)'],
+      ['--eval', 'go(2)'], ['--eval', 'go(1)', '--label', 'a'], ['--height', '700'], ['--height', '701'], ['--wait', '0'],
+      ['--wait', '2000'], ['--full'], ['--full', '--height', '700']];
+    const names = [...variants.map((argv) => name(argv)), name([], { browser: '/a/chrome' }), name([], { browser: '/b/chrome' })];
+    assert.equal(new Set(names).size, names.length, names.join('\n'));
+    for (const argv of variants) {
+      assert.equal(name([...argv, '--timeout', '5']), name(argv), argv.join(' '));
+      assert.equal(name([...argv, '--out', 'elsewhere']), name(argv), argv.join(' '));
+    }
+  });
+
+  test('the longest name a run can make fits a 255-byte file name', () => {
+    const base = pageName(`${'x'.repeat(300)}.html`);
+    const options = parsed(['--label', 'y'.repeat(MAX_LABEL), '--eval', 'z', '--height', '4000', '--wait', '60000', '--full']);
+    const longest = `${shotName(base, options, { width: 4000, theme: 'light', part: 'part8of8', browser: '/b' })}.png`;
+    assert.ok(Buffer.byteLength(longest) <= 255, `${Buffer.byteLength(longest)} bytes`);
   });
 });
 
@@ -276,7 +303,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
 
   test('shoots at the exact width and height, in each theme, and reports overflow and page problems', async (t) => {
     const { page, out } = setupPage(t);
-    const r = await render([page, '--widths', '390,1280', '--out', out, '--wait', '100']);
+    const r = await render([page, '--widths', '390,1280', '--out', out]);
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.split('\n');
     for (const [width, height] of [[390, 844], [1280, 800]]) {
@@ -305,7 +332,8 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', state, '--label', 'tall', '--full', '--out', out, '--wait', '0']);
     assert.equal(r.status, 0, r.stderr);
     const tiles = fs.readdirSync(out).sort();
-    assert.deepEqual(tiles, ['fixture-tall-390-light-part1of3.png', 'fixture-tall-390-light-part2of3.png', 'fixture-tall-390-light-part3of3.png']);
+    assert.equal(tiles.length, 3, tiles.join(' '));
+    tiles.forEach((tile, i) => assert.match(tile, new RegExp(`^fixture_tall-390-light-[0-9a-f]{8}-part${i + 1}of3\\.png$`)));
     tiles.forEach((tile, i) => assertColour(readPng(path.join(out, tile)).topLeft, bands[i], `tile ${i + 1}`));
     assert.doesNotMatch(r.stdout, /OVERFLOW-X/);
   });
@@ -332,7 +360,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir };
     const shots = [];
     for (const page of pages) {
-      const r = await render([page, '--widths', '390', '--themes', 'light', '--wait', '0'], { env, cwd: work });
+      const r = await render([page, '--widths', '390', '--themes', 'light'], { env, cwd: work });
       assert.equal(r.status, 0, r.stderr);
       shots.push(r.stdout.split('\n')[0].split('  ')[0]);
     }
@@ -359,7 +387,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const work = path.join(dir, 'work');
     fs.mkdirSync(work);
     const env = { ...process.env, TMP: dir, TEMP: dir, TMPDIR: dir };
-    const r = await render([page, '--widths', '390', '--themes', 'light', '--wait', '0'], { env, cwd: work });
+    const r = await render([page, '--widths', '390', '--themes', 'light'], { env, cwd: work });
     assert.equal(r.status, 0, r.stderr);
     const uid = process.getuid?.();
     const shots = path.join(dir, uid === undefined ? 'design-preview.shots' : `design-preview.shots-${uid}`);
@@ -421,7 +449,7 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     const shots = r.stdout.split('\n').map((line) => line.split('  ')[0]).filter((first) => !first.startsWith(' ') && first.endsWith('.png'));
     assert.equal(shots.length, 2, r.stdout);
     for (const [shot, theme] of shots.map((s, i) => [s, ['light', 'dark'][i]])) {
-      assert.match(path.basename(shot), new RegExp(`^routed-eval-[0-9a-f]{6}-390-${theme}\\.png$`));
+      assert.match(path.basename(shot), new RegExp(`^routed-390-${theme}-[0-9a-f]{8}\\.png$`));
       assert.ok(fs.existsSync(shot), shot);
     }
   });
@@ -445,6 +473,25 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
       // Where the browser can't have its sandbox, a page from the network is refused first.
       assert.match(r.stderr, new RegExp(`render: (${url.replace(/[.]/g, '\\.')} answered HTTP ${status}|refused: )`), route);
     }
+  });
+
+  test('an --eval that takes the page to an HTTP error fails the run with its status', async (t) => {
+    const { page, out } = setupPage(t);
+    const server = http.createServer((request, response) => {
+      response.writeHead(404, { 'content-type': 'text/html' }).end('<p>not here</p>');
+    });
+    server.on('connection', (socket) => socket.unref());
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    server.unref();
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const url = `http://127.0.0.1:${server.address().port}/missing`;
+    const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', `location.href = '${url}'`, '--out', out]);
+    assert.equal(r.status, 1, r.stdout);
+    // Without the sandbox the network is off, so there the page can't be loaded at all.
+    assert.match(r.stderr, new RegExp(`render: (--eval left the page at ${url.replace(/[.]/g, '\\.')}, which answered HTTP 404|--eval left the page at a page that could not be loaded: ${url.replace(/[.]/g, '\\.')})`));
   });
 
   test('a server that never answers fails the run at --timeout, without a crash', async (t) => {

@@ -60,7 +60,10 @@ const makeProfile = (root) => {
 // Adds the browser's process id to the profile's marker.
 const markBrowser = (profile, browserPid) => writeMarker(profile, { node: process.pid, browser: browserPid });
 
+// Whether a process exists (one we may not signal counts). Only a whole number above 0 is
+// asked about: process.kill(0) or a negative pid would reach a whole process group.
 const isAlive = (pid) => {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -106,4 +109,4 @@ const sweepProfiles = (root, now, maxAgeMs, alive = isAlive) => {
   }).length;
 };
 
-module.exports = { privatePath, privateFolder, rootPath, profileRoot, makeProfile, markBrowser, sweepProfiles, PROFILE_PREFIX, MARKER };
+module.exports = { isAlive, privatePath, privateFolder, rootPath, profileRoot, makeProfile, markBrowser, sweepProfiles, PROFILE_PREFIX, MARKER };

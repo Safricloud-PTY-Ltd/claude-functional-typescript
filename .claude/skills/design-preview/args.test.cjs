@@ -4,7 +4,7 @@
 'use strict';
 const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseArgs, FLAGS, MAX_PAIRS, isUrl, isLocalPage } = require('./args.cjs');
+const { parseArgs, FLAGS, MAX_PAIRS, MAX_LABEL, isUrl, isLocalPage } = require('./args.cjs');
 
 const options = (argv) => {
   const parsed = parseArgs(argv);
@@ -20,10 +20,10 @@ describe('parseArgs', () => {
     });
   });
 
-  test('reads every option, and makes the label safe for a file name', () => {
+  test('reads every option', () => {
     assert.deepEqual(options(['p.html', '--widths', '320,768', '--height', '700', '--themes', 'dark', '--eval', 'go()',
-      '--label', 'step 2/a', '--full', '--wait', '0', '--timeout', '5', '--out', 'shots']), {
-      page: 'p.html', widths: [320, 768], height: 700, themes: ['dark'], eval: 'go()', label: 'step-2-a',
+      '--label', 'step-2_a', '--full', '--wait', '0', '--timeout', '5', '--out', 'shots']), {
+      page: 'p.html', widths: [320, 768], height: 700, themes: ['dark'], eval: 'go()', label: 'step-2_a',
       full: true, wait: 0, timeout: 5, out: 'shots', help: false,
     });
   });
@@ -54,6 +54,15 @@ describe('parseArgs', () => {
     assert.deepEqual(parseArgs(['p.html', '--widths', widths(MAX_PAIRS / 2 + 1)]), {
       ok: false, error: `${MAX_PAIRS + 2} width and theme pairs; a run renders at most ${MAX_PAIRS}: split it, or drop a theme`,
     });
+  });
+
+  test(`a label is 1 to ${MAX_LABEL} letters, digits, - or _, taken as given, never rewritten`, () => {
+    const refused = { ok: false, error: `--label takes 1 to ${MAX_LABEL} letters, digits, - or _` };
+    assert.deepEqual(parseArgs(['p.html', '--label', '']), refused);
+    assert.deepEqual(parseArgs(['p.html', '--label', 'step 2/a']), refused);
+    assert.deepEqual(parseArgs(['p.html', '--label', 'x'.repeat(MAX_LABEL + 1)]), refused);
+    assert.equal(options(['p.html', '--label', 'x'.repeat(MAX_LABEL)]).label.length, MAX_LABEL);
+    assert.equal(options(['p.html', '--label', 'Tab_2-a']).label, 'Tab_2-a');
   });
 
   test('a value may start with a single dash', () => {

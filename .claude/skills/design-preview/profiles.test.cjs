@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { rootPath, profileRoot, makeProfile, markBrowser, sweepProfiles, PROFILE_PREFIX, MARKER } = require('./profiles.cjs');
+const { isAlive, rootPath, profileRoot, makeProfile, markBrowser, sweepProfiles, PROFILE_PREFIX, MARKER } = require('./profiles.cjs');
 
 const HOUR = 60 * 60 * 1000;
 const tempDir = (t) => {
@@ -65,6 +65,13 @@ describe('makeProfile and markBrowser', () => {
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(profile, MARKER), 'utf8')), { node: process.pid });
     markBrowser(profile, 4242);
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(profile, MARKER), 'utf8')), { node: process.pid, browser: 4242 });
+  });
+});
+
+describe('isAlive', () => {
+  test('this process is alive; a pid that is 0, negative or not a whole number is never asked about', () => {
+    assert.equal(isAlive(process.pid), true);
+    for (const pid of [0, -1, -process.pid, 1.5, NaN, undefined]) assert.equal(isAlive(pid), false, String(pid));
   });
 });
 

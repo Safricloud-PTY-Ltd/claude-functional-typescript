@@ -128,10 +128,11 @@ node .claude/skills/design-preview/render.cjs contributions/in-progress/<id>/des
 
 - **Cover every screen and every state** the page has, at phone width (390) and desktop
   width (1280). A prototype with a screen or state switcher needs one run per screen and
-  state, with `--eval` to select it and `--label` to name the shots readably (without a
-  label, the code's hash goes in the name); two runs with the same page and options at the
-  same time write the same files, so run those one after another. Use `--full` where the
-  first screenful isn't the whole screen. Both themes for at least the main screens.
+  state, with `--eval` to select it and `--label` (1 to 100 letters, digits, `-` or `_`) to
+  name the shots readably; a shot's name always differs when any setting that can change it
+  differs. Two runs with the same page and options at the same time write the same files,
+  so run those one after another. Use `--full` where the first screenful isn't the whole
+  screen. Both themes for at least the main screens.
 - **Read the output, then open the shots.** `OVERFLOW-X` means the page scrolls sideways,
   and only the line says by how much: the shot is cut at the viewport. `past the right edge`
   means look: cut off, or a deliberate scroller. Then look at each PNG for what no number

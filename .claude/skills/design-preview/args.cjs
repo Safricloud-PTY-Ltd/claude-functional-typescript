@@ -9,6 +9,7 @@
 //     error    one sentence saying what is wrong, for a person or an agent to act on
 //   FLAGS                   every flag, and whether it takes a value (the next word)
 //   MAX_PAIRS               the most width-and-theme pairs one run renders (repeats count once)
+//   MAX_LABEL               the longest --label (letters, digits, - and _ only)
 //   isUrl(page)             the page is given as an http:, https: or file: URL
 //   isLocalPage(page)       the page is a file on this machine: a path, or a file: URL
 'use strict';
@@ -32,6 +33,13 @@ const FLAGS = Object.freeze({
 // a page is slow, times 8 tiles with --full. Twelve covers six widths in both themes and keeps
 // a run well inside a Bash tool call's two minutes; more is a second run.
 const MAX_PAIRS = 12;
+
+// The longest label. A shot's file name is at most the page's name (60), the label, the width,
+// theme, settings hash and tile (about 40) and .png: 100 keeps it well under the 255 bytes
+// NTFS and ext4 allow, so a run never fails at the end on a name it could have refused first.
+const MAX_LABEL = 100;
+// Taken as given, never rewritten: rewriting made `a b` and `a/b` one label.
+const LABEL = /^[A-Za-z0-9_-]+$/;
 
 const isUrl = (page) => /^(https?|file):/i.test(page);
 const unique = (list) => [...new Set(list)];
@@ -78,7 +86,7 @@ const parseArgs = (argv) => {
   };
   if (values['--height'] !== undefined) options.height = Number(values['--height']);
   if (values['--eval'] !== undefined) options.eval = values['--eval'];
-  if (values['--label'] !== undefined) options.label = values['--label'].replace(/[^A-Za-z0-9_-]/g, '-');
+  if (values['--label'] !== undefined) options.label = values['--label'];
   if (values['--out'] !== undefined) options.out = values['--out'];
   if (options.help) return { ok: true, options };
   const fail = (message) => ({ ok: false, error: message });
@@ -88,9 +96,12 @@ const parseArgs = (argv) => {
   if (!options.themes.every((t) => t === 'light' || t === 'dark')) return fail('--themes takes light and dark, comma-separated');
   if (!isWhole(options.wait, 0, 60000)) return fail('--wait takes whole milliseconds from 0 to 60000');
   if (!isWhole(options.timeout, 1, 120)) return fail('--timeout takes whole seconds from 1 to 120');
+  if (options.label !== undefined && !(LABEL.test(options.label) && options.label.length <= MAX_LABEL)) {
+    return fail(`--label takes 1 to ${MAX_LABEL} letters, digits, - or _`);
+  }
   const pairs = options.widths.length * options.themes.length;
   if (pairs > MAX_PAIRS) return fail(`${pairs} width and theme pairs; a run renders at most ${MAX_PAIRS}: split it, or drop a theme`);
   return { ok: true, options };
 };
 
-module.exports = { parseArgs, FLAGS, MAX_PAIRS, isUrl, isLocalPage };
+module.exports = { parseArgs, FLAGS, MAX_PAIRS, MAX_LABEL, isUrl, isLocalPage };
