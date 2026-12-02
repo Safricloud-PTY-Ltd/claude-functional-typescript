@@ -118,7 +118,9 @@ draw.
   module's barrel (a type through a barrel is fine); `shell/` may import its domain's `core/`
   barrel; `app/` may import anything in its package; nothing outside a package's `src/app/`
   imports it (enforced).
-- `import type { ... }` for types. No default exports. No circular imports (enforced).
+- `import type { ... }` for types. An import whose every name is a type is `import type`,
+  never `import { type X }`, which still loads the module (and, for a barrel, all it
+  re-exports). No default exports. No circular imports (all enforced).
 - ESM only: no `require`, `createRequire` or `require.resolve` (enforced). To load a heavy
   module late, `await import('#name')` at a boundary that is already async (a command's
   dispatch) and pass the module into deps. A synchronous lazy load means the seam is in the
@@ -185,7 +187,10 @@ Result (enforced by `eslint-plugin-neverthrow`).
   10,000 characters, ending `" ... [truncated from <n> characters]"` when longer. `cause` is
   the value itself, neither copied nor frozen. `JSON.stringify` gives `{"kind":"Unexpected",
   "message":…}`: the cause and its stack never reach a log line or a response by accident.
-  Log the message; inspect the cause when debugging.
+  Log the message; inspect the cause when debugging. Pass the value itself: its `toJSON` is
+  not enumerable, so a spread copy (`{ ...error, requestId }`) loses it, and the copy's JSON
+  carries the cause, with any fields the cause holds, or throws on a bigint or cyclic cause.
+  To add context, wrap it: `{ requestId, error }`.
 - No `try`/`catch` in core. No `throw` anywhere except `packages/shared/src/stub.ts` and
   shell adapters converting a foreign API.
 
@@ -284,8 +289,8 @@ The starter tree is Node. A web front end is a package beside `app` (`project-sc
 Adding a package; what was measured is in its Versions, 2026-12-02), and React changes this:
 
 - **Components and hooks live in a domain's `ui/` module**, beside `core/` and `shell/`.
-  `ui/` may import React; `core/` never does, and neither `core/` nor `shell/` imports `ui/`
-  (both enforced). A component decides nothing a pure function could: formatting and rules
+  `ui/` may import React; `core/` never does, and neither `core/` nor `shell/` imports `ui/`,
+  nor reaches it at run time through another domain's barrel (all enforced). A component decides nothing a pure function could: formatting and rules
   live in `core/`, and the component calls them. Effects reach it as deps in its props,
   built in `app/`. A component is named for what it renders, in `PascalCase.tsx`, which is
   how the rules of hooks know it; a hook is `use<Thing>.ts`. One per file.
