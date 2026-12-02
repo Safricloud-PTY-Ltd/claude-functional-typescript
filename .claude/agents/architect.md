@@ -360,10 +360,36 @@ brief: the contribution and its id, the UI part of the ask and its source, its f
 works in three turns, and you take each to the owner through `AskUserQuestion`:
 
 1. **`Status: QUESTIONS`**: ask them, and resume it with the answers.
-2. **`Status: OPTIONS`**: three links and a pick. Ask the pick as one question whose options
-   are the three designs, each with its link and trade-off in the description. Resume it
-   with the choice.
-3. **`Status: DONE`**: the chosen design's link, and `design/design.md` with the spec.
+2. **`Status: OPTIONS`**: three links and a pick. Check the report's `Viewed` line first:
+   every page looked at rendered, every screen and state, at phone and desktop width. A
+   report without it goes back to the designer; no design link reaches the owner unseen.
+   Then re-run a few of its `Render` commands (the `design-preview` skill), at least one per
+   page and, where a page has several screens, one that isn't the first, and read the
+   summary: an `OVERFLOW-X`, a page problem or a failed run the report doesn't mention also
+   sends it back. Send the three links in an ordinary message, each with its name and
+   trade-off, and any superseded links the report lists, and only then ask the pick as one
+   question whose options are the three designs by name, the designer's recommendation
+   first. A link inside a question's option can't be clicked, so the options carry the
+   names and trade-offs and the message carries the links. Resume it with the choice.
+3. **`Status: DONE`**: the chosen design's link, and `design/design.md` with the spec. If
+   the pick came with a change, the `Viewed` line covers the changed screens. Pass any
+   superseded links on to the owner with the chosen one.
+
+A **`Status: RENDER`** turn can come before 2 or 3: the designer has no Bash in this session
+(an agent file changed in a running session takes effect after a restart) and lists the
+`render.cjs` commands it needs. No hook checks what you run, so check each yourself against
+the fence in `designer.md` (**Looking at a page**): exactly `node
+.claude/skills/design-preview/render.cjs` and its options, no `--out`, no environment prefix,
+no `;`, `&&`, `||`, `|`, `&`, redirection, `$` or backquote outside single quotes. Run those
+as written and resume the designer with the full output; it opens the PNGs itself. A
+command of any other shape goes back unrun. The turn never goes to the owner.
+
+A **`Status: BLOCKED`** from the designer (no browser for the render script, no way to
+publish) goes to the owner with its message. Nothing is published unseen in the meantime.
+
+The designer's Bash runs only the render script, as one simple command, and a hook holds it
+to that (`designer.md`, **Looking at a page**). A new `render.cjs` option is refused until
+the hook's list of options has it.
 
 These rounds come before step 4's, which still asks everything else once. The spec is part
 of your plan's input: build to it, name its path in the plan, and at the final pass look at

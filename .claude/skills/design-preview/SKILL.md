@@ -20,27 +20,51 @@ which shows images.
 
 | Option | What it does |
 | :-- | :-- |
-| `--widths 390,1280` | One set of shots per viewport width. |
+| `--widths 390,1280` | One set of shots per viewport width, 200 to 4000. |
 | `--height <px>` | Viewport height. Default 844 up to 600px wide, else 800. |
 | `--themes light,dark` | `prefers-color-scheme` values to render. |
-| `--eval "<js>"` | Runs in the page after load, before the shot. Use it to pick a screen or a state in a prototype that has several. |
+| `--eval "<js>"` | Runs in the page after load, before the shot. Use it to pick a screen or a state in a prototype that has several. JavaScript with a `$` in it goes in single quotes. |
 | `--label <name>` | Added to the file names, so shots of different states don't overwrite each other. |
 | `--full` | The whole page as viewport-height tiles (at most 8), not just the first screenful. |
 | `--wait <ms>` | Settle time after load and after `--eval`. Default 400. |
-| `--out <dir>` | Output folder. Default `node_modules/.cache/design-preview/<page>/`, which git ignores. |
+| `--timeout <s>` | The longest the page's load, an `--eval` or any other browser call may take before the run fails. Default 30, at most 120. |
+| `--help` | Prints the options. |
+| `--out <dir>` | Output folder. Not for the designer: its Bash fence refuses it. |
 
-Set `DESIGN_BROWSER` to a browser binary to skip the search.
+`DESIGN_BROWSER`, set to a browser binary, skips the search. It is for people and CI; a
+designer can't set it, because its fence refuses an environment prefix.
+
+**The designer** runs this script and nothing else through Bash, as one simple command with
+the options above except `--out`; a hook holds it to that shape (`designer.md`, **Looking at
+a page**). Every other agent may use `--out` and `DESIGN_BROWSER` as it likes.
+
+## Where the shots go
+
+`node_modules/.cache/design-preview/<page>/`, under the directory the command runs in, which
+git ignores; the system temp folder if there is no `node_modules`. `<page>` is the file's
+name, or a URL's host and path. The paths printed by a run are its shots. The folder may also
+hold older shots: of an earlier run with more widths, or of another page with the same file
+name.
 
 ## Reading the output
 
 - **`OVERFLOW-X`**: the page scrolls sideways. The line names the elements that stick out
-  past the viewport's right edge. On a phone this is nearly always a bug.
+  past the viewport's right edge, and how far. On a phone this is nearly always a bug. The
+  shot is cut at the viewport, so it shows something reaching the edge but not how far past
+  it the page runs: the line is the evidence, not the picture.
 - **`past the right edge`** without `OVERFLOW-X`: elements cross the edge but the page
   doesn't scroll. They are cut off, or they sit in a deliberate sideways scroller. Look at
   the shot to tell which.
-- **`page problems`**: exceptions, `console.error` calls and failed requests.
-- **`note: the file has no viewport meta tag`**: expected for an Artifact page, whose host
+- **`page problems`**: exceptions, `console.error` calls, and failed requests with their URL,
+  HTTP errors included.
+- **`note: the page has no viewport meta tag`**: expected for an Artifact page, whose host
   adds one. A page served on its own needs the tag.
+- **`render: note: the browser sandbox is unavailable`** (Linux only): the machine restricts
+  the user namespaces Chrome's sandbox needs (Ubuntu 23.10 and later, most containers), so
+  the run went ahead without the sandbox. The shots are fine.
+- **Exit 1 with `render: <reason>`**: no shot from that run can be trusted. A page that can't
+  be loaded, an HTTP error on the page itself, an `--eval` that throws or never settles, and
+  no browser found all end here, with the reason on stderr.
 
 The numbers find what a glance misses, and a glance finds what the numbers can't: contrast,
 hierarchy, a truncated label, a state that looks wrong. Do both.
@@ -52,6 +76,34 @@ least the main screens. `--full` wherever the first screenful doesn't show the w
 A prototype with a screen or state switcher needs one run per screen and state, each with
 its own `--eval` and `--label`.
 
+## It leaves no browser behind
+
+Each run starts its own headless browser on a fresh profile in the temp folder and closes
+it, and the profile, when it ends. A run that is killed or hangs ends the same way:
+
+- The protocol runs over a pipe, so a browser whose node process dies exits. On Windows,
+  node's job object ends it too.
+- Every browser call has a timeout (`--timeout`), so a hung page or `--eval` fails the run
+  instead of holding a browser open.
+- A run whose parent process exits stops within a second. On Linux and macOS the parent is
+  the shell that ran the command. Under Git Bash on Windows it is bash itself only when bash
+  runs the command alone (the table's first row). Claude Code's Bash tool wraps every
+  command, so there the parent is a bash stub that outlives a killed shell, and the timeout
+  is the bound, as in the table's second row.
+- A profile left by a run killed outright is removed by a later run once it is an hour old.
+
+Measured on 2026-12-02, Windows 11, Node 24.19, counting browser processes by the private
+temp folder in their command lines. The run under test hung in `--eval`, the worst case.
+
+| Killed from outside | The script from #41 | This script |
+| :-- | :-- | :-- |
+| the shell that ran it, as its only command | 12 browser processes and node, for good | none within a second |
+| the shell that ran it, in a `;` batch | 12 and node, for good | none at 35s (the 30s timeout) |
+| node itself, or the whole process tree | none | none |
+
+The #41 script also left its 5.8 MB profile behind after every normal Windows run; this one
+left none in more than 30.
+
 ## Why it drives the browser over DevTools
 
 `chrome --headless --screenshot --window-size=390,844` can't be trusted for this (measured
@@ -60,6 +112,23 @@ crop of a wider layout and shows overflow that isn't there. And the page follows
 system's colour scheme whatever flag is passed. Over the DevTools protocol the viewport and
 the colour scheme are set exactly. The script lays the page out at exactly the width asked
 for (`mobile: false`), because an Artifact page has no viewport tag in its file and would
-otherwise be laid out 980px wide.
+otherwise be laid out 980px wide. A `100vh` hero is one viewport tall in the shots, `--full`
+tiles included (measured, Chrome 158).
 
-Not measured: macOS and Linux (the browser search covers both, untested), and Edge.
+## Measured, and not
+
+`render.test.cjs` renders a fixture page in whatever browser the machine has, and checks exact
+widths, both themes, overflow with its culprit, a console error, a failed request, `--eval`,
+`--full`, a page that can't be loaded, a server that never answers, an `--eval` that never
+settles, node killed outright, and (Linux and macOS only) a parent that exits. Without a
+browser those tests skip and say so; with `DESIGN_PREVIEW_REQUIRE_BROWSER=1` a missing
+browser fails them, which is how CI runs them. The shell-killed rows of the table, the
+`100vh` behaviour and the profile count were measured by hand, not by the tests.
+
+- **Measured:** Windows 11 with Chrome 158 and Edge 158; Linux in an Alpine container with
+  Chromium 158, as root and as a non-root user (the sandbox retry), with every test passing in
+  twelve runs in a row.
+- **Not measured here:** macOS, and Ubuntu with Google Chrome. The browser search covers
+  both (`/Applications` and `~/Applications`; `/opt/google/chrome/chrome` and `PATH`), and
+  the scaffold repository's CI is set up to run the tests on both. Ubuntu's own `chromium-browser` is
+  a snap and is tried last, untested: a snap browser has a private `/tmp`.

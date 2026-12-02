@@ -173,11 +173,33 @@ three turns, and you carry each one to the owner through `AskUserQuestion`:
 1. **`Status: QUESTIONS`.** Ask them as soon as they arrive, each prefixed `[design]`, in
    their own round. They narrow the direction, so they can't wait for wave 1's round.
    Resume the designer with the answers.
-2. **`Status: OPTIONS`.** Three links and a pick. Ask the pick as one question whose
-   options are the three designs by name, the designer's recommendation first. Put each
-   design's link and its trade-off in its option's description, because the owner may see
-   only the dialog. Resume the designer with the choice and anything the owner added.
-3. **`Status: DONE`.** The chosen design's link, and `design/design.md` with the spec.
+2. **`Status: OPTIONS`.** Three links and a pick. First check the report's `Viewed` line:
+   every page looked at rendered, every screen and state, at phone and desktop width. A
+   report without it goes back to the designer; no design link reaches the owner unseen.
+   Then re-run a few of its `Render` commands (the `design-preview` skill), at least one per
+   page and, where a page has several screens, one that isn't the first, and read the
+   summary: an `OVERFLOW-X`, a page problem or a failed run the report doesn't mention also
+   sends it back. Then send the three links in an ordinary message, each with its name and
+   trade-off, and any superseded links the report lists, and only after that ask the pick
+   as one question whose options are the three designs by name, the designer's
+   recommendation first. A link inside a question's option can't be clicked, so the options
+   carry the names and trade-offs and the message carries the links. Resume the designer
+   with the choice and anything the owner added.
+3. **`Status: DONE`.** The chosen design's link, and `design/design.md` with the spec. If
+   the pick came with a change, the `Viewed` line covers the changed screens. Pass any
+   superseded links on to the owner with the chosen one.
+
+A **`Status: RENDER`** turn can come before 2 or 3: the designer has no Bash in this session
+(an agent file changed in a running session takes effect after a restart) and lists the
+`render.cjs` commands it needs. No hook checks what you run, so check each yourself against
+the fence in `designer.md` (**Looking at a page**): exactly `node
+.claude/skills/design-preview/render.cjs` and its options, no `--out`, no environment prefix,
+no `;`, `&&`, `||`, `|`, `&`, redirection, `$` or backquote outside single quotes. Run those
+as written and resume the designer with the full output; it opens the PNGs itself. A
+command of any other shape goes back unrun. The turn never goes to the owner.
+
+A **`Status: BLOCKED`** from the designer (no browser for the render script, no way to
+publish) goes to the owner with its message. Nothing is published unseen in the meantime.
 
 Then write the review with the design in it: the link, and what it settles. Have the git
 manager commit the `design/` folder with the review. Every workstream that builds UI gets
@@ -189,6 +211,9 @@ built beside the chosen design.
 - **No designer** for a change with no UI.
 - **The designer writes only in its folder**, and the write guard holds it there. That
   folder is in the reserve, so no territory includes it.
+- **The designer's Bash runs only the render script**, as one simple command, and a hook
+  holds it to that (`designer.md`, **Looking at a page**). A new `render.cjs` option is
+  refused until the hook's list of options has it.
 - **Check the format ignore file before the spawn.** The root `.prettierignore` needs the
   line `contributions/**/design`. A project bootstrapped before the designer existed lacks
   it, and the designer runs no formatter, so its pages and notes then fail the pre-commit
