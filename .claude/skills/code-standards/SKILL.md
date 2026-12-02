@@ -379,6 +379,17 @@ Adding a package; what was measured is in its Versions, 2026-12-02), and React c
     objects.
   - Never assert that a library's rebuilt output equals a generated input: zod drops a nested
     `__proto__`, and JSON can't carry `-0`. Assert acceptance and the real round trip.
+  - A hostile fixture (a throwing getter, a proxy whose trap throws, a revoked proxy) carries
+    an own `fc.toStringMethod` that returns its name, and a proxy's trap lets that key
+    through. Without it a failing `fc.assert` reports only the fixture's own error, with no
+    seed, path or counterexample.
+- **Never hand a Vitest matcher a hostile or near-limit value.** When the assertion fails,
+  the matcher formats the value, and the formatting throws instead: `expect(revoked).toBe(x)`
+  failed with "Cannot perform 'has' on a proxy that has been revoked", not with the assertion.
+  Compare first and assert the boolean: `expect(error.cause === cause).toBe(true)`.
+- **A string near the engine's limit costs nothing until it is read.** `'a'.repeat(n)` is a
+  rope; the first read flattens it (545 MB and 56 ms at the maximum length, on Node 24). A
+  test that reads one goes in `<base>.slow.test.ts`.
 - A guard test is built from the shape that breaks. A timing guard that only tried
   one-character names passed an exponential regex at 0.0 ms. A differential test reports
   its hit rate: one that matched 1 input in 250,000 "agreed" on everything.

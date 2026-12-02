@@ -21,7 +21,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       # Type-aware ESLint holds the whole program in memory. A project of ~1,700 modules passed
-      # Node's default ~2 GB heap on the runner and aborted (exit 134); the runner has 16 GB.
+      # Node's default ~2 GB heap on the runner and aborted (exit 134). The standard
+      # ubuntu-latest runner has 16 GB for a public repository but 8 GB for a private one
+      # (docs.github.com, "GitHub-hosted runners"), where 8192 is the whole machine: if this
+      # step there dies with exit 137 (killed) rather than a heap message, lower it to 6144.
       - run: pnpm check
         env:
           NODE_OPTIONS: --max-old-space-size=8192

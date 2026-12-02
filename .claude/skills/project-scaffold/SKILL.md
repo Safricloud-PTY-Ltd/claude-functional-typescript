@@ -201,7 +201,10 @@ typechecks, and a test that compared one to `{ kind, cause }` (the old starter's
   add vitest and fast-check and nothing else.
 - **Layers are matched below `src/`.** `layer(name)` in `.dependency-cruiser.cjs` is
   `^(packages/[^/]+/src)/(?:name/|.*/name/)`, for `core`, `shell`, `ui` and `test-support`, so
-  a workspace package named `core` isn't taken for functional core. Production core's rule
+  a workspace package named `core` isn't taken for functional core. It is an alternation
+  because dependency-cruiser refuses a nested quantifier such as `(.*/)?` or `(?:[^/]+/)*`
+  as "an unsafe regular expression" when it loads the config; rewrite any such suggestion
+  the same way. Production core's rule
   checks every edge by where it lands, so a relative import out of `src/` and a type-only
   import of any package both fail.
 - **A second dependency-cruiser pass checks what core reaches at run time.** `core-is-pure`
@@ -441,6 +444,14 @@ zod 4.6.7.
   mount boundary both start `fatal: not a git repository (or any `, which `gitState` takes as
   "outside"; a `GIT_DIR` naming nothing gives `fatal: not a git repository: '<path>'`, which
   it refuses. Only the node tests ran on Linux, not a bootstrap or `pnpm check`.
+- For claude-functional-typescript#47: lefthook 2.2.4 given an unformatted `.tsx` with
+  `lefthook run pre-commit --file` skipped format and lint ("no files for inspection") with
+  the old globs and refused it with the new; dependency-cruiser 18.9 refused `(.*/)?` and
+  `(?:[^/]+/)*` in a rule path ("has an unsafe regular expression. Bailing out.") and loaded
+  the alternation; and the two test-guidance claims in code-standards (a matcher formatting a
+  revoked proxy, a hostile fast-check fixture without `fc.toStringMethod`) were run on vitest
+  5.1.2 and fast-check 4.11.0. The CI heap comment cites GitHub's runner table (16 GB public,
+  8 GB private); the 8192 value was not measured on a private runner.
 - ESLint, both ways: the barrel rule refused `export type Money = number` in an `index.ts` and
   passed `export type { A } from`, `export type * from`, `export * as c from`,
   `export { d } from` and a comment. A recording fake in `test-support/` passed (the old

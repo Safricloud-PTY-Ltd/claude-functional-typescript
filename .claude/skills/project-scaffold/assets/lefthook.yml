@@ -3,10 +3,10 @@ pre-commit:
   parallel: true
   jobs:
     - name: format
-      glob: '*.{ts,js,cjs,json,md,yml,yaml}'
+      glob: '*.{ts,tsx,js,cjs,json,md,yml,yaml}'
       run: pnpm exec prettier --check {staged_files}
     - name: lint
-      glob: '*.{ts,js}'
+      glob: '*.{ts,tsx,js}'
       # .claude/ ships the template configs in project-scaffold/assets/; ESLint would take that
       # eslint.config.js as the nearest config for those files and fail on its imports.
       exclude:
