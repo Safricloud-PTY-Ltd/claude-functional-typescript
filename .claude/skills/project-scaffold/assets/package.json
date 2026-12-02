@@ -5,7 +5,7 @@
   "packageManager": "pnpm@11.25.0",
   "type": "module",
   "engines": {
-    "node": ">=24"
+    "node": "^24.15.0 || >=26.0.0"
   },
   "scripts": {
     "start": "pnpm --filter @<project-name>/app start",
@@ -20,9 +20,10 @@
     "test:watch": "vitest",
     "coverage": "vitest run --coverage --mode full",
     "deps": "depcruise packages",
-    "deps:graph": "depcruise packages --output-type dot | dot -T svg > reports/deps.svg",
+    "deps:graph": "node -e \"require('node:fs').mkdirSync('reports', { recursive: true })\" && depcruise packages --output-type dot | dot -Tsvg -o reports/deps.svg",
     "deadcode": "knip",
-    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm deps && pnpm deadcode",
+    "no-stubs": "git rev-parse --git-dir && (git grep -n --untracked -e @stub -- packages && exit 1 || exit 0)",
+    "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm deps && pnpm deadcode && pnpm no-stubs",
     "mutation": "stryker run",
     "build": "echo 'nothing to build: node runs every package src/ directly' && exit 0",
     "e2e": "echo 'no e2e suite yet' && exit 0"

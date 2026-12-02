@@ -4,6 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # @types/node follows the Node 24 runtime that CI and engines use, not the newest Node:
+      # newer majors type APIs that Node 24 doesn't have (claude-functional-typescript#45).
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
     groups:
       dev-tooling:
         dependency-type: development

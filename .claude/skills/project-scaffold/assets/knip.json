@@ -15,7 +15,8 @@
     "packages/app": {
       "entry": ["src/**/index.{ts,tsx}", "src/**/*.test-d.{ts,tsx}"],
       "project": ["src/**/*.{ts,tsx}"],
-      "ignoreDependencies": ["neverthrow", "zod"]
+      "ignoreDependencies": ["neverthrow", "zod"],
+      "ignoreIssues": { "package.json": ["subpaths"] }
     }
   }
 }
