@@ -42,13 +42,27 @@ still holds; only the way a brief is dispatched changes.
   called again. Always give it the turn you're waiting for: 0 after `start`, n after the n-th
   resume (the one that sent `answer-<n>.md`). The background `start` or `resume` may not have
   published its turn yet when `wait` begins; with the turn named, `wait` waits for that turn
-  instead of reporting the previous one. Exit 3 means not started yet or still running, exit 4 means the run's process died (its Bash task was killed) with no result. `wait`
-  returns as soon as it sees the pid gone. It takes the dead turn's file check against that
-  turn's baseline, keeps it in `meta.json` marked as died, writes it to `report.md` and
-  `report-<n>.md`, and prints it. Resolve its lines as for any report before you start a fresh
-  brief or resume it; a fresh brief is the only way on from a dead turn 0, which has no thread
-  to resume. A resume keeps that check, and takes it itself if no `wait` saw the death. Taken
-  after the death, it also holds anything that changed since, yours included.
+  instead of reporting the previous one. Run the `wait with:` command that `start` and `resume`
+  print exactly as printed: it is quoted for Bash with forward slashes. Its exit codes:
+  - 0: the turn is done; its report follows.
+  - 3: still running, or not published yet; call `wait` again.
+  - 4: the run's process died (its Bash task was killed) with no result. `wait` returns as soon
+    as it sees the pid gone. It takes the dead turn's file check against that turn's baseline,
+    keeps it in `meta.json` marked as died, writes it to `report.md` and `report-<n>.md`, and
+    prints it. Resolve its lines as for any report before you start a fresh brief or resume.
+    A resume keeps that check, and takes it itself if no `wait` saw the death. Taken after the
+    death, it also holds anything that changed since, yours included. A dead turn 0 can be
+    resumed only if Codex had started its thread (the id is recovered from the turn's events);
+    otherwise start a fresh brief.
+  - 5: the turn was not published within 120 s. Its `start` or `resume` refused (a model or speed
+    not allowed, Codex not found, no thread id, still running) or crashed before publishing it.
+    Read that Bash task's output.
+  - 6: the turn ended, but no report exists for it.
+
+  `wait` and `resume` change a run's `meta.json` only under a lock file in the run directory
+  (`lock`, holding its holder's pid), so two of them never write over each other's turn. A lock
+  whose holder has died is taken over. The state machine they follow is written out at the top
+  of `codex-subagent.cjs`'s recovery code.
   A run started by the older wrapper (no per-turn checks in `meta.json`) keeps its report too:
   the first `wait` that finds it dead, or the first resume, copies `report.md` to
   `report-legacy.md` before anything replaces it, and each later report shows its file check,

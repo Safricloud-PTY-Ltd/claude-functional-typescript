@@ -11,7 +11,9 @@
 //   node codex-subagent.cjs wait   <outdir> [seconds=540] [turn]
 //                                                             prints that turn's report when done (0 after start, n
 //                                                             after the n-th resume; default the current turn); exit 3
-//                                                             if not started or still running, exit 4 if it died
+//                                                             if not published yet or still running, 4 if it died,
+//                                                             5 if not published within 120 s (its start or resume
+//                                                             refused or crashed first), 6 if it has no report
 //   node codex-subagent.cjs resume <outdir> <message.md> [added.txt]
 //                                                             continues the same Codex session (answers to NEEDS);
 //                                                             added.txt grants more files from this turn on
@@ -134,10 +136,36 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
   '-o', lastFile, '-',
 ];
 
-// Runs codex synchronously, then publishes the turn. The order is what a concurrent wait, or a
-// retry after a crash, relies on: events and stderr, then meta.json with the turn's file check,
-// then both reports, and exit-<n> last, so an exit file means the reports are there. Every file
-// goes through writeAtomic, so no reader ever sees half of one.
+// ===== The run directory: a state machine =====
+//
+// Files, their writer, and the order. Every write goes through writeAtomic (a reader sees the
+// old text or the new, never part), and every change to meta.json is made under the run lock
+// with meta.json re-read inside it, so two processes never write over each other's turn.
+//
+//   start   before.json, prompt.md, then meta.json {turns: 0, pid}            -> turn 0 published
+//   resume  under the lock: adopt a legacy run, record a dead turn, recover a lost thread id;
+//           then before-<n>.json, message-<n>.md, then meta.json {turns: n, pid: its own}
+//                                                                               -> turn n published
+//   run     (in start's or resume's process, after publishing) codex writes last-<n>.md; then
+//           events-<n>.jsonl and stderr-<n>.log; then under the lock: meta.json (thread id, the
+//           turn's file check), report-<n>.md and report.md, and exit-<n> last -> turn n done
+//   wait    reads only, except where it records a death, under the lock, as resume does
+//
+// What a reader of turn n sees (wait's turnState):
+//   no meta.json, or meta.json on turn < n   pending: not published yet. Published within the
+//                                             grace (120 s, longer than a snapshot), or wait
+//                                             exits 5: its start or resume refused or crashed
+//   meta.json on n, exit-<n>                  done; the reports were written before exit-<n>
+//   meta.json on n, pid alive, no exit-<n>    running
+//   meta.json on n, pid gone, no exit-<n>     died: the turn's process stopped mid-turn
+//   meta.json on a turn > n                   over; its audit entry says whether it died
+//
+// A crash after any one write leaves a state the same step completes when run again: a resume
+// stopped before its meta.json leaves the previous turn current; a death is recorded once and its
+// reports rewritten on every later sighting; a legacy report is archived once and read from the
+// archive; a lock whose holder is gone is taken over.
+
+// Runs codex synchronously, then publishes the turn (see the state machine above).
 function run(outdir, mode, codexJs) {
   const saved = JSON.parse(read(path.join(outdir, 'meta.json')));
   // Runs started before the per-role settings existed carry no model or tier; fill from the role.
@@ -148,19 +176,74 @@ function run(outdir, mode, codexJs) {
   const r = spawnSync(process.execPath, codexArgv(codexJs, meta, last, mode), {
     input: prompt, cwd: ROOT, maxBuffer: 1 << 28, encoding: 'utf8',
   });
-  writeAtomic(path.join(outdir, `events-${n}.jsonl`), r.stdout || '');
+  const stdout = r.stdout || '';
+  writeAtomic(path.join(outdir, `events-${n}.jsonl`), stdout);
   writeAtomic(path.join(outdir, `stderr-${n}.log`), (r.stderr || '') + (r.error ? `\n${r.error}` : ''));
-  const thread = (r.stdout || '').split('\n').map((l) => { try { return JSON.parse(l); } catch { return undefined; } })
-    .find((e) => e && (e.type === 'thread.started' || e.thread_id));
-  if (thread && !meta.threadId) meta.threadId = thread.thread_id || thread.id;
-  // Each turn's file check is kept, so a resume's report still shows what earlier turns did.
-  meta.audit = [...(meta.audit || []).filter((t) => t.turn !== n), { turn: n, lines: checkTurn(outdir, meta, n) }];
-  saveMeta(outdir, meta);
-  publish(outdir, meta, n, r.status, r.stdout || '');
-  writeAtomic(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
+  withLock(outdir, () => {
+    const current = { ...roleConfig(saved.role), ...JSON.parse(read(path.join(outdir, 'meta.json'))) };
+    const done = {
+      ...current,
+      threadId: current.threadId || threadIdFrom(stdout),
+      // Each turn's file check is kept, so a resume's report still shows what earlier turns did.
+      audit: [...(current.audit || []).filter((t) => t.turn !== n), { turn: n, lines: checkTurn(outdir, current, n) }],
+    };
+    saveMeta(outdir, done);
+    publish(outdir, done, n, r.status, stdout);
+    writeAtomic(path.join(outdir, `exit-${n}`), String(r.status ?? 1));
+  });
+}
+
+// The Codex thread id in a turn's --json events, or undefined. run() and recovery share it: a
+// turn that died after saving its events but before meta.json still has a thread to resume.
+function threadIdFrom(events) {
+  for (const line of events.split('\n')) {
+    let e;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (e && (e.type === 'thread.started' || e.thread_id)) return e.thread_id || e.id;
+  }
+  return undefined;
 }
 
 const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// The run lock: a file named `lock` holding its holder's pid, created exclusively. Every change to
+// meta.json happens inside one, after re-reading meta.json. A lock whose pid is gone (or that has
+// held no pid for 5 s: a holder stopped between creating and filling it) is stale and taken over:
+// it is renamed aside first, and put back if what was renamed turns out to be a live holder's.
+let heldLock;
+process.on('exit', () => { if (heldLock) { try { fs.unlinkSync(heldLock); } catch { /* already gone */ } } });
+function lockIsStale(file) {
+  let text;
+  let stat;
+  try { text = read(file); stat = fs.statSync(file); } catch { return false; }
+  const pid = Number(text);
+  return Number.isSafeInteger(pid) && pid > 0 ? !alive(pid) : Date.now() - stat.mtimeMs > 5000;
+}
+function takeStaleLock(file) {
+  const aside = `${file}.${process.pid}.stale`;
+  try { fs.renameSync(file, aside); } catch { return; }
+  if (!lockIsStale(aside)) { try { fs.linkSync(aside, file); } catch { /* the slot was taken; its taker holds it */ } }
+  try { fs.unlinkSync(aside); } catch { /* gone */ }
+}
+function withLock(outdir, fn) {
+  const file = path.join(outdir, 'lock');
+  const deadline = Date.now() + 60000;
+  for (;;) {
+    try {
+      const fd = fs.openSync(file, 'wx');
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      if (lockIsStale(file)) { takeStaleLock(file); continue; }
+      if (Date.now() > deadline) die(`${outdir} has been locked for a minute by another wait or resume (lock file: ${file})`);
+      sleep(50);
+    }
+  }
+  heldLock = file;
+  try { return fn(); } finally { heldLock = undefined; try { fs.unlinkSync(file); } catch { /* gone */ } }
+}
 
 // Writes whole or not at all: a crash mid-write leaves the previous file (or none), never half of
 // one, and a reader sees the old text or the new. The only writeFileSync in this file (a test
@@ -384,14 +467,17 @@ function runState(outdir) {
 // reuses it. Both reports are then (re)written from meta and the turn's saved events (Codex's
 // errors survive if run() got as far as saving them), so a call stopped between the save and the
 // reports finishes them on the next. Returns the meta.
+// A thread id found only in the events (the turn died between saving them and meta.json) is kept.
+// Called under the run lock with a meta.json just read.
 function recordDeath(outdir, meta) {
   const n = meta.turns;
+  const eventsFile = path.join(outdir, `events-${n}.jsonl`);
+  const events = fs.existsSync(eventsFile) ? read(eventsFile) : '';
   const prior = (meta.audit || []).find((t) => t.turn === n && !t.legacy);
-  const recorded = Boolean(prior?.died);
-  const next = recorded ? meta : withDeadTurn(meta, prior ? prior.lines : checkTurn(outdir, meta, n));
-  if (!recorded) saveMeta(outdir, next);
-  const events = path.join(outdir, `events-${n}.jsonl`);
-  publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, fs.existsSync(events) ? read(events) : '');
+  const withCheck = prior?.died ? meta : withDeadTurn(meta, prior ? prior.lines : checkTurn(outdir, meta, n));
+  const next = { ...withCheck, threadId: withCheck.threadId || threadIdFrom(events) };
+  if (JSON.stringify(next) !== JSON.stringify(meta)) saveMeta(outdir, next);
+  publish(outdir, next, n, `none: pid ${meta.pid} gone, no exit file`, events);
   return next;
 }
 
@@ -441,32 +527,72 @@ function turnState(outdir, want) {
   return { meta, n, status: done ? 'done' : died ? 'died' : 'running' };
 }
 
+// Turn n's report: its own report-<n>.md; for a turn the earlier wrapper ran, its archived report
+// (cumulative through the last turn it covers); for the current turn of a run never adopted, the
+// report.md that wrapper wrote. Undefined when none of these exists.
+function reportFor(outdir, meta, n) {
+  const own = path.join(outdir, `report-${n}.md`);
+  if (fs.existsSync(own)) return read(own);
+  const legacy = (meta?.audit || []).find((t) => t.legacy && t.turn >= n);
+  const archive = path.join(outdir, 'report-legacy.md');
+  if (legacy && fs.existsSync(archive)) {
+    return `(turn ${n} ran under the earlier wrapper; its report, cumulative through turn ${legacy.turn}, follows)\n\n${read(archive)}`;
+  }
+  const current = path.join(outdir, 'report.md');
+  if (meta && !Array.isArray(meta.audit) && n === meta.turns && fs.existsSync(current)) return read(current);
+  return undefined;
+}
+
+// How long a turn may stay unpublished before wait gives up on it: longer than a resume's
+// snapshot and handoff. The environment variable exists for the tests.
+const publishGraceMs = () => 1000 * Number(process.env.CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS || 120);
+
+// Exit codes: 0 the turn is done (its report printed); 3 still running, or not published yet and
+// still within the grace; 4 it died (its kept file check printed); 5 not published within the
+// grace; 6 it ended but no report for it exists.
 function wait(outdir, seconds, want) {
-  const deadline = Date.now() + seconds * 1000;
+  const started = Date.now();
+  const deadline = started + seconds * 1000;
+  const grace = started + publishGraceMs();
   let state = turnState(outdir, want);
-  while ((state.status === 'pending' || state.status === 'running') && Date.now() < deadline) {
+  while (Date.now() < deadline && (state.status === 'running' || (state.status === 'pending' && Date.now() < grace))) {
     sleep(1000);
     state = turnState(outdir, want);
   }
+  // A death is recorded under the run lock, with the turn re-read there: the turn may have been
+  // recorded and moved on by a resume while this wait was looking.
+  if (state.status === 'died' && !state.over) {
+    state = withLock(outdir, () => {
+      const now = turnState(outdir, want);
+      if (now.status === 'died' && !now.over) recordDeath(outdir, adoptLegacy(outdir, now.meta, false));
+      return turnState(outdir, want);
+    });
+  }
   const { meta, n } = state;
   const id = meta?.briefId || path.basename(path.resolve(outdir, '..'));
-  const turnReport = () => {
-    const own = path.join(outdir, `report-${n}.md`);
-    return read(fs.existsSync(own) ? own : path.join(outdir, 'report.md'));
-  };
   if (state.status === 'pending') {
-    process.stdout.write(`${id}: turn ${n} hasn't started (${meta ? `the run is at turn ${meta.turns}` : 'no meta.json yet'}); call wait again\n`);
-    process.exit(3);
+    const where = meta ? `the run is still at turn ${meta.turns}` : 'there is no meta.json yet';
+    const late = Date.now() >= grace;
+    process.stdout.write(late
+      ? `${id}: turn ${n} was not published within ${publishGraceMs() / 1000} s (${where}): its start or resume refused or crashed before publishing it, or none was run. Read that Bash task's output.\n`
+      : `${id}: turn ${n} hasn't started yet (${where}); call wait again\n`);
+    process.exit(late ? 5 : 3);
   }
   if (state.status === 'running') { process.stdout.write(`${id}: still running (turn ${n})\n`); process.exit(3); }
+  const text = reportFor(outdir, meta, n);
+  if (text === undefined) { process.stdout.write(`${id}: turn ${n} ended, but no report exists for turn ${n}\n`); process.exit(6); }
   if (state.status === 'died') {
-    if (!state.over) recordDeath(outdir, adoptLegacy(outdir, meta, false));
-    process.stdout.write(`${id}: died (turn ${n}; its process was gone with no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n`);
-    process.stdout.write(turnReport() + '\n');
+    process.stdout.write(`${id}: died (turn ${n}; its process was gone with no exit file). Its Bash task was killed; its file check is below and kept. Start a fresh brief, or resume if it has a thread id.\n\n${text}\n`);
     process.exit(4);
   }
-  process.stdout.write(turnReport() + '\n');
+  process.stdout.write(text + '\n');
 }
+
+// The wait command for turn n, as the architect pastes it into Bash (Git Bash on Windows): run
+// from the repository root, forward slashes, every path single-quoted.
+const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+const forward = (p) => p.replace(/\\/g, '/');
+const waitCommand = (outdir, n) => `node ${shellQuote(forward(path.relative(ROOT, __filename)))} wait ${shellQuote(forward(path.resolve(outdir)))} 540 ${n}`;
 
 // One repo-relative path per line, slashes forward.
 const parseList = (text) => text.split(/\r?\n/).map((s) => s.trim().replace(/\\/g, '/')).filter(Boolean);
@@ -502,27 +628,34 @@ if (cmd === '--required') {
   writeAtomic(path.join(outdir, 'before.json'), JSON.stringify(snapshot()));
   writeAtomic(path.join(outdir, 'prompt.md'), buildPrompt(role, workstream, brief, allowed, readDocs(role)));
   saveMeta(outdir, { briefId, role, workstream, model, effort, tier, allowed, stubbed, turns: 0, pid: process.pid });
-  process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}" 540 0\n`);
+  process.stdout.write(`${briefId}: started on ${model} (${effort}${tier ? `, ${tier}` : ''}); wait with: ${waitCommand(outdir, 0)}\n`);
   launch(outdir, 'start', codexJs);
 } else if (cmd === 'resume') {
   const [outdir, messageFile, addedFile] = a;
   if (!outdir || !messageFile) die('usage: resume <outdir> <message.md> [added.txt]');
-  const { meta: saved, done, died } = runState(outdir);
-  if (!done && !died) die(`${saved.briefId} is still running`);
-  if (!saved.threadId) die(`${saved.briefId} has no Codex thread id to resume; start a fresh brief`);
-  checkConfig({ ...roleConfig(saved.role), ...saved });
-  const codexJs = codexOrDie();
+  if (!fs.existsSync(path.join(outdir, 'meta.json'))) die(`${outdir} holds no brief (no meta.json); start one`);
+  const message = read(messageFile);
   const added = addedFile ? parseList(read(addedFile)) : [];
-  const adopted = adoptLegacy(outdir, saved, done);
-  const checked = died ? recordDeath(outdir, adopted) : adopted;
-  const meta = nextTurn(checked, added, hasStub, process.pid);
-  // This turn's baseline: what the architect changed at handoff (a helper stub for a NEEDS, its
-  // tests, a fixed contract) is not the run's doing. meta.json goes last: until it does, the
-  // previous turn is still the current one, and a resume run again redoes these two files.
-  writeAtomic(path.join(outdir, `before-${meta.turns}.json`), JSON.stringify(snapshot()));
-  writeAtomic(path.join(outdir, `message-${meta.turns}.md`), resumePrompt(read(messageFile), added));
-  saveMeta(outdir, meta);
-  process.stdout.write(`${meta.briefId}: resumed (turn ${meta.turns}); wait with: node ${path.relative(ROOT, __filename)} wait "${outdir}" 540 ${meta.turns}\n`);
+  const codexJs = codexOrDie();
+  // The handoff, under the run lock with the turn re-read there (a wait may be recording the
+  // same death). meta.json goes last: until it does, the previous turn is still the current one,
+  // and a resume run again redoes the handoff files.
+  const meta = withLock(outdir, () => {
+    const { meta: saved, done, died } = runState(outdir);
+    if (!done && !died) die(`${saved.briefId} is still running`);
+    checkConfig({ ...roleConfig(saved.role), ...saved });
+    const adopted = adoptLegacy(outdir, saved, done);
+    const checked = died ? recordDeath(outdir, adopted) : adopted;
+    if (!checked.threadId) die(`${saved.briefId} has no Codex thread id to resume (its first turn ended before Codex started a thread); start a fresh brief`);
+    const next = nextTurn(checked, added, hasStub, process.pid);
+    // This turn's baseline: what the architect changed at handoff (a helper stub for a NEEDS, its
+    // tests, a fixed contract) is not the run's doing.
+    writeAtomic(path.join(outdir, `before-${next.turns}.json`), JSON.stringify(snapshot()));
+    writeAtomic(path.join(outdir, `message-${next.turns}.md`), resumePrompt(message, added));
+    saveMeta(outdir, next);
+    return next;
+  });
+  process.stdout.write(`${meta.briefId}: resumed (turn ${meta.turns}); wait with: ${waitCommand(outdir, meta.turns)}\n`);
   launch(outdir, 'resume', codexJs);
 } else if (cmd === 'wait') {
   const [outdir, secondsArg, turnArg] = a;

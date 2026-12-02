@@ -591,6 +591,110 @@ test("a turn that died after saving its events is published with them: Codex's e
   assert.ok(w.stdout.includes(`## Codex errors\n- ${warning}`), w.stdout);
 });
 
+// ---- round 6: publishing, the run lock, reports per turn, the thread id, the printed command ----
+
+const GRACE = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '1' };
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const spawnWait = (args, env) => {
+  const { spawn } = require('node:child_process');
+  const child = spawn(process.execPath, [SCRIPT, 'wait', ...args], { env: cliEnv(env) });
+  const result = { out: '' };
+  child.stdout.on('data', (d) => { result.out += d; });
+  result.exited = new Promise((resolve) => child.on('exit', resolve));
+  result.child = child;
+  return result;
+};
+
+test('a turn nobody publishes (its start or resume refused or crashed first) ends wait with exit 5 after the grace', (t) => {
+  const { dir, env } = fakeRun(t);
+  const neverStarted = cli(['wait', path.join(dir, 'run'), '60', '0'], { ...env, ...GRACE });
+  assert.equal(neverStarted.status, 5, neverStarted.stdout);
+  assert.match(neverStarted.stdout, /refused or crashed before publishing it/);
+  const { run, env: env2 } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
+  const neverResumed = cli(['wait', run, '60', '1'], { ...env2, ...GRACE });
+  assert.equal(neverResumed.status, 5, neverResumed.stdout);
+});
+
+test('a recovery that waited for the run lock re-reads the turn, and never writes over the newer turn saved meanwhile', async (t) => {
+  const line = '- CHECK   modified x.ts — recorded by the resume that held the lock';
+  const meta1 = { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', turns: 1, pid: deadPid(), audit: [{ turn: 0, lines: [] }] };
+  const { run, env } = fakeRun(t, meta1);
+  fs.rmSync(path.join(run, 'exit-1'));
+  fs.writeFileSync(path.join(run, 'lock'), String(process.pid));
+  const w = spawnWait([run, '60', '1'], env);
+  await sleepMs(2000);
+  assert.equal(w.child.exitCode, null, `wait went ahead without the lock: ${w.out}`);
+  // While the waiter is held, the lock's holder records turn 1's death and moves the run to turn 2.
+  const turn2 = { ...meta1, turns: 2, pid: process.pid, audit: [{ turn: 0, lines: [] }, { turn: 1, lines: [line], died: true }] };
+  fs.writeFileSync(path.join(run, 'meta.json'), JSON.stringify(turn2));
+  fs.writeFileSync(path.join(run, 'report-1.md'), `turn 1 died\n${line}`);
+  fs.rmSync(path.join(run, 'lock'));
+  assert.equal(await w.exited, 4, w.out);
+  assert.ok(w.out.includes(line), w.out);
+  assert.deepEqual(JSON.parse(readRun(run, 'meta.json')), turn2);
+});
+
+test("a lock whose holder's process is gone is taken over", (t) => {
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
+  fs.writeFileSync(path.join(run, 'lock'), String(deadPid()));
+  const r = cli(['resume', run, file('answer.md', 'go on')], env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.existsSync(path.join(run, 'lock')), false);
+});
+
+test("wait for a turn the earlier wrapper ran prints the archived report; a turn with no report at all exits 6", (t) => {
+  const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 0, threadId: 't1' };
+  const { run, file, env } = fakeRun(t, legacyMeta);
+  fs.writeFileSync(path.join(run, 'report.md'), LEGACY_REPORT);
+  assert.equal(cli(['resume', run, file('answer.md', 'go on')], env).status, 0);
+  const old = cli(['wait', run, '30', '0'], env);
+  assert.equal(old.status, 0, old.stderr);
+  assert.ok(old.stdout.includes(LEGACY_REPORT), old.stdout);
+  assert.equal(old.stdout.includes('turn 1, codex exit'), false);
+  fs.rmSync(path.join(run, 'report-1.md'));
+  const missing = cli(['wait', run, '30', '1'], env);
+  assert.equal(missing.status, 6, missing.stdout);
+  assert.match(missing.stdout, /no report exists for turn 1/);
+});
+
+test("a dead turn 0 whose events hold the thread id can be resumed, directly or after a wait, and the id is kept", (t) => {
+  const events = `${JSON.stringify({ type: 'thread.started', thread_id: 't0' })}\n`;
+  const setup = () => {
+    const made = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', pid: deadPid() });
+    fs.rmSync(path.join(made.run, 'exit-0'));
+    fs.writeFileSync(path.join(made.run, 'events-0.jsonl'), events);
+    return made;
+  };
+  const direct = setup();
+  const r = cli(['resume', direct.run, direct.file('answer.md', 'go on')], direct.env);
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(direct.env.FAKE_ARGV, 'utf8')).slice(0, 3), ['exec', 'resume', 't0']);
+  assert.equal(JSON.parse(readRun(direct.run, 'meta.json')).threadId, 't0');
+
+  const waited = setup();
+  assert.equal(cli(['wait', waited.run, '30', '0'], waited.env).status, 4);
+  assert.equal(JSON.parse(readRun(waited.run, 'meta.json')).threadId, 't0');
+  assert.equal(cli(['resume', waited.run, waited.file('answer.md', 'go on')], waited.env).status, 0);
+});
+
+test('the wait command start and resume print runs as printed in bash, from the repository root', (t) => {
+  const { dir, run, file, env } = fakeRun(t);
+  const fresh = path.join(dir, "fresh run's dir");
+  const started = cli(['start', 'implementor', 'billing', file('brief.md', 'Brief I-billing-2.1'), file('allowed.txt', A), fresh], env);
+  assert.equal(started.status, 0, started.stderr);
+  const resumed = cli(['resume', fresh, file('answer.md', 'go on')], env);
+  assert.equal(resumed.status, 0, resumed.stderr);
+  for (const [output, turn] of [[started.stdout, 0], [resumed.stdout, 1]]) {
+    const command = output.match(/wait with: (.*)$/m)[1];
+    // No path separator is a backslash; the one backslash allowed is the shell's '\'' quote escape.
+    assert.equal(command.replace(/'\\''/g, '').includes('\\'), false, command);
+    const r = spawnSync('bash', ['-c', command], { encoding: 'utf8', cwd: path.join(__dirname, '..', '..', '..'), env: cliEnv(env) });
+    assert.equal(r.status, 0, `${command}\n${r.stderr}`);
+    assert.match(r.stdout, new RegExp(`— turn ${turn}, codex exit 0`));
+  }
+  assert.ok(run);
+});
+
 test("resuming a run from main's on-disk format archives its report and keeps its file check in later reports", (t) => {
   const legacyMeta = { briefId: 'I-billing-2.1', role: 'implementor', workstream: 'billing', model: 'gpt-6.2-astra', effort: 'medium', allowed: [A], turns: 0, threadId: 't1' };
   const { run, file, env } = fakeRun(t, legacyMeta);
