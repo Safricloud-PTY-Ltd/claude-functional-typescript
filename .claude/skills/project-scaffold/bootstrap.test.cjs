@@ -238,34 +238,46 @@ test('checkPnpm takes pnpm 11 or later and refuses older or unreadable versions'
   assert.match(bootstrap.checkPnpm('10.33.0').error, /too old/);
 });
 
-test('gitState inits outside a repository, not at its root, and refuses below its root', (t) => {
-  const dir = tempDir(t);
-  const outside = bootstrap.gitState(dir);
-  if (!outside.init) return t.skip(`${os.tmpdir()} is inside a git repository`);
-  assert.equal(spawnSync('git', ['init', '-q'], { cwd: dir }).status, 0);
-  assert.deepEqual(bootstrap.gitState(dir), { init: false });
-  const below = path.join(dir, 'sub');
-  fs.mkdirSync(below);
-  assert.match(bootstrap.gitState(below).error, /inside the repository/);
-  assert.match(bootstrap.gitState(path.join(dir, '.git')).error, /work tree/);
+// The git tests' prerequisite is git itself, decided without gitState, so a gitState that
+// wrongly refuses a plain directory fails them instead of skipping them.
+const gitMissing = spawnSync('git', ['--version']).status !== 0;
+
+// An environment in which git's repository discovery stops at dir's parent, so dir is
+// outside any repository even when the temp directory sits inside one.
+const isolated = (dir, extra = {}) => ({
+  ...process.env,
+  GIT_CEILING_DIRECTORIES: path.dirname(fs.realpathSync.native(dir)),
+  ...extra,
 });
 
-test('gitState refuses a bare repository, a failing git and a missing git', (t) => {
+test('gitState inits outside a repository, not at its root, and refuses below its root', { skip: gitMissing && 'git is not on PATH' }, (t) => {
   const dir = tempDir(t);
-  if (!bootstrap.gitState(dir).init) return t.skip(`${os.tmpdir()} is inside a git repository`);
-  const badConfig = { ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.bare', GIT_CONFIG_VALUE_0: 'bogus' };
+  const env = isolated(dir);
+  assert.deepEqual(bootstrap.gitState(dir, env), { init: true });
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: dir }).status, 0);
+  assert.deepEqual(bootstrap.gitState(dir, env), { init: false });
+  const below = path.join(dir, 'sub');
+  fs.mkdirSync(below);
+  assert.match(bootstrap.gitState(below, env).error, /inside the repository/);
+  assert.match(bootstrap.gitState(path.join(dir, '.git'), env).error, /work tree/);
+});
+
+test('gitState refuses a bare repository, a failing git and a missing git', { skip: gitMissing && 'git is not on PATH' }, (t) => {
+  const dir = tempDir(t);
+  assert.deepEqual(bootstrap.gitState(dir, isolated(dir)), { init: true });
   const bare = path.join(dir, 'bare');
   fs.mkdirSync(bare);
   assert.equal(spawnSync('git', ['init', '-q', '--bare'], { cwd: bare }).status, 0);
-  assert.match(bootstrap.gitState(bare).error, /bare repository/);
+  assert.match(bootstrap.gitState(bare, isolated(dir)).error, /bare repository/);
   const repo = path.join(dir, 'repo');
   fs.mkdirSync(repo);
   assert.equal(spawnSync('git', ['init', '-q'], { cwd: repo }).status, 0);
+  const badConfig = isolated(dir, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.bare', GIT_CONFIG_VALUE_0: 'bogus' });
   assert.match(bootstrap.gitState(repo, badConfig).error, /bad boolean config value/);
-  const noGit = { ...process.env, PATH: path.dirname(process.execPath), Path: path.dirname(process.execPath) };
+  const noGit = isolated(dir, { PATH: path.dirname(process.execPath), Path: path.dirname(process.execPath) });
   assert.match(bootstrap.gitState(dir, noGit).error, /git didn't run/);
   // A GIT_DIR that names nothing is a broken setup, not "outside a repository".
-  const missingGitDir = { ...process.env, GIT_DIR: path.join(dir, 'no-such-git-dir') };
+  const missingGitDir = isolated(dir, { GIT_DIR: path.join(dir, 'no-such-git-dir') });
   assert.match(bootstrap.gitState(dir, missingGitDir).error, /not a git repository: /);
 });
 

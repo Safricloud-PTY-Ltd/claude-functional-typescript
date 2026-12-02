@@ -106,17 +106,32 @@ for the architect's review, not something to silence. Turn a rule to `warn` only
 comment saying which contribution turns it back to `error`.
 
 A project bootstrapped before 2026-12-02 gets this skill with a `--force` upgrade, but not the
-configs it describes. To take that day's fixes, copy from `assets/`:
-- `.dependency-cruiser.cjs`, `.dependency-cruiser.runtime.cjs` and `eslint.config.js` whole,
-  then put back the project's own additions (a react-hooks block, say);
-- in `package.json`, `engines`, `deps`, `deps:graph`, `no-stubs` and `check`;
-- in `knip.json`, the `ignoreIssues` line, only for a package that doesn't yet import
-  through both `#shared` and `#<domain>`; first remove any knip pin and its Dependabot
+configs it describes. To take that day's fixes, copy from `assets/` (this list is every asset
+the change touched; `git diff` of `assets/` against the earlier scaffold shows the same 23
+files):
+- whole, then put back the project's own additions (a react-hooks block, say):
+  `.dependency-cruiser.cjs` (core, shell, ui and test-support matched below `src/`, the core
+  and test rules, `ui-is-the-edge`, `max-depth-module`, `dist/` excluded,
+  `getBuiltinModule` counted), the new `.dependency-cruiser.runtime.cjs`, and
+  `eslint.config.js` (ignores, test-support as tests, the barrel rule,
+  `no-import-type-side-effects`, `ignoreTypePattern`);
+- in `package.json`: `engines`, `deps` (now two passes), `deps:graph`, the new `no-stubs`,
+  and `check` (which ends with it);
+- in `knip.json`: the `ignoreIssues` line, only for a package that doesn't yet import
+  through both `#shared` and `#<domain>`. First remove any knip pin and its Dependabot
   `ignore`, because knip before 6.45 refuses the line;
-- `stryker.config.json`'s `test-support` exclude and `vitest.config.ts`'s `main.{ts,tsx}`;
-- `dependabot.yml`'s `@types/node` ignore, with `pnpm add -Dw @types/node@^24`;
-- from `packages/shared/src/`: `errors.ts`, `describeCause.ts`, `boundMessage.ts`, `stub.ts`,
-  their normal and slow tests, `index.test.ts` and `test-support/`.
+- in `stryker.config.json`, the `test-support` exclude; in `vitest.config.ts`, the coverage
+  exclude's `main.{ts,tsx}`;
+- in `.github/dependabot.yml`, the `ignore` list: `@types/node` majors and `typescript`
+  majors. Then `pnpm add -Dw @types/node@^24` and, if a TypeScript 7 got in,
+  `pnpm add -Dw typescript@6`;
+- `packages/shared/src/`, every file but `brand.ts`, `brand.test-d.ts` and `index.ts`:
+  `errors.ts`, `describeCause.ts`, `boundMessage.ts`, `stub.ts`; `errors.test.ts`,
+  `describeCause.test.ts`, `boundMessage.test.ts`, `errors.slow.test.ts`,
+  `boundMessage.slow.test.ts`, `boundMessage.perf.test.ts`; `index.test.ts` and
+  `index.test-d.ts` (the barrel's acceptance tests, which now pin `Unexpected`'s and
+  `NotImplemented`'s shapes); and `test-support/` (`anyCause.ts`, `index.ts`,
+  `index.test.ts`).
 
 `Unexpected` gained an enumerable `message`, so code that built one as a literal no longer
 typechecks, and a test that compared one to `{ kind, cause }` (the old starter's did) fails.
