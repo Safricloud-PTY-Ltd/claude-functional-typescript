@@ -190,7 +190,7 @@ three turns, and you carry each one to the owner through `AskUserQuestion`:
    superseded links on to the owner with the chosen one.
 
 A **`Status: RENDER`** turn can come before 2 or 3: the designer has no Bash in this session
-(an agent file changed in a running session takes effect after a restart) and lists the
+(an edit to an agent file can take a while to reach new spawns) and lists the
 `render.cjs` commands it needs. No hook checks what you run, so check each yourself against
 the fence in `designer.md` (**Looking at a page**): exactly `node
 .claude/skills/design-preview/render.cjs` and its options, no `--out`, no environment prefix,

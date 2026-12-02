@@ -44,7 +44,8 @@ a page**). Every other agent may use `--out` and `DESIGN_BROWSER` as it likes.
 git ignores; the system temp folder if there is no `node_modules`. `<page>` is the file's
 name, or a URL's host and path. The paths printed by a run are its shots. The folder may also
 hold older shots: of an earlier run with more widths, or of another page with the same file
-name.
+name. Two runs of one page at the same time write the same paths unless each has its own
+`--label`, so run them one after another, or label them.
 
 ## Reading the output
 
