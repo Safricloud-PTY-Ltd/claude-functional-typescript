@@ -556,18 +556,26 @@ const shootOne = async ({ cdp, tab, documentStatus }, { options, target, base, o
   await loaded;
   const status = documentStatus.get(navigation.loaderId);
   if (status >= 400) throw new Error(`${target} answered HTTP ${status}`);
-  await send('Runtime.evaluate', { expression: 'document.fonts.ready.then(() => true)', awaitPromise: true });
-  await sleep(options.wait);
+  const settle = async () => {
+    await send('Runtime.evaluate', { expression: 'document.fonts.ready.then(() => true)', awaitPromise: true });
+    await sleep(options.wait);
+  };
+  await settle();
   // The page itself may have navigated while it settled (a redirect), and an --eval may (a
   // click on a link, a location change). Before the --eval, so it acts on the document it
   // will be shot on, and again before the shot: wait out a navigation in progress, then
-  // refuse an error page or one that answered 400 or more. One not yet started isn't seen.
+  // refuse an error page or one that answered 400 or more, and give a new document the same
+  // settle the first one had. One not yet started isn't seen.
+  let settled = navigation.loaderId;
   const checkLanded = async (who) => {
     await settleMainFrame(tab.main, options.timeout * 1000);
     if (tab.main.loaderId === navigation.loaderId) return;
     if (tab.main.unreachable) throw new Error(`${who} a page that could not be loaded: ${tab.main.unreachable}`);
     const landed = documentStatus.get(tab.main.loaderId);
     if (landed >= 400) throw new Error(`${who} ${tab.main.url}, which answered HTTP ${landed}`);
+    if (tab.main.loaderId === settled) return;
+    settled = tab.main.loaderId;
+    await settle();
   };
   await checkLanded('the page went on to');
   if (options.eval !== undefined) {

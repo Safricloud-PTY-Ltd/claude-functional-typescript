@@ -537,17 +537,20 @@ describe('a real render', { skip: SKIP, concurrency: false }, () => {
     for (const shot of shots) assertColour(readPng(shot).topLeft, [255, 0, 0], path.basename(shot));
   });
 
-  test('an --eval runs on the page a navigation during the settle lands on, not the one it left', async (t) => {
+  test('an --eval runs on the page a navigation during the settle lands on, once that page has settled too', async (t) => {
     const { page, out } = setupPage(t);
-    // The destination answers 200 after 1s, red by default; the --eval turns it blue.
+    // The destination answers 200 after 1s, red, and marks itself ready 200ms after its load.
+    // The --eval paints it blue if it is ready, yellow if it acts on a page still settling.
     const base = await serve(t, (request, response) => {
       setTimeout(() => response.writeHead(200, { 'content-type': 'text/html' })
-        .end('<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>html, body { margin: 0; background: rgb(255, 0, 0); }</style></head><body>second</body></html>'), 1000);
+        .end('<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>html, body { margin: 0; background: rgb(255, 0, 0); }</style></head>'
+          + "<body>second<script>addEventListener('load', () => setTimeout(() => { document.body.dataset.ready = '1'; }, 200));</script></body></html>"), 1000);
     });
     // After its own load, so the run's load wait is over and the navigation lands in the settle.
     fs.writeFileSync(page, FIXTURE.replace("console.error('fixture-boom');",
       `addEventListener('load', () => setTimeout(() => { location.href = '${base}/second'; }, 50));`));
-    const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', "document.body.style.background = 'rgb(0, 0, 255)'", '--out', out]);
+    const state = "document.body.style.background = document.body.dataset.ready ? 'rgb(0, 0, 255)' : 'rgb(255, 255, 0)'";
+    const r = await render([page, '--widths', '390', '--themes', 'light', '--eval', state, '--out', out]);
     if (ranUnsandboxed(r)) {
       // No network without the sandbox: the destination can't be loaded, and the run says so.
       assert.equal(r.status, 1, r.stdout);
