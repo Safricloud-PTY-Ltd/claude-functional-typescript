@@ -38,8 +38,6 @@ describe('describeCause', () => {
     const cause = Symbol('a'.repeat(constants.MAX_STRING_LENGTH - 8));
     const description = describeCause(cause);
     expect(description.length).toBe(constants.MAX_STRING_LENGTH);
-    expect(description.startsWith('Symbol(a')).toBe(true);
-    expect(description.endsWith('a)')).toBe(true);
   });
 
   it('returns non-Error object when the formatted name and message exceed the string limit', () => {

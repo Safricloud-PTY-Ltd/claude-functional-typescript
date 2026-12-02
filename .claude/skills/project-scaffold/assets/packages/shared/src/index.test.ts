@@ -20,6 +20,14 @@ describe('shared barrel', () => {
     );
   });
 
+  it('bounds an oversized message and retains the full string cause', () => {
+    const cause = 'a'.repeat(20000);
+    const error = toUnexpected(cause);
+    expect(error.message.length).toBe(10000);
+    expect(error.message.endsWith(' ... [truncated from 20000 characters]')).toBe(true);
+    expect(error.cause === cause).toBe(true);
+  });
+
   it('maps a thrown revoked proxy into an Err that retains the proxy', () => {
     const { proxy, revoke } = Proxy.revocable({}, {});
     revoke();
@@ -29,7 +37,7 @@ describe('shared barrel', () => {
     }, toUnexpected)();
     expect(result.isErr()).toBe(true);
     if (result.isErr()) {
-      expect(result.error.cause).toBe(proxy);
+      expect(result.error.cause === proxy).toBe(true);
       expect(result.error.message).toBe('non-Error object');
     }
   });

@@ -99,10 +99,14 @@ describe('anyCause', () => {
     ).toBe(true);
   });
 
-  it('draws a revoked proxy over a function', () => {
-    expect(sample.some((value) => typeof value === 'function' && hasUnreadableMessage(value))).toBe(
-      true,
-    );
+  it("draws a callable proxy whose message read raises the revoked proxy's TypeError", () => {
+    expect(
+      sample.some((value) => {
+        if (typeof value !== 'function') return false;
+        const message = readMessage(value);
+        return message.isErr() && message.error instanceof TypeError;
+      }),
+    ).toBe(true);
   });
 
   it('draws a cause with a readable message whose name read throws', () => {
