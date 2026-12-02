@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# PreToolUse hook on Edit|Write. Decides who may write which file.
+# PreToolUse hook on Edit|Write|NotebookEdit. Decides who may write which file. A notebook's path
+# (tool_input.notebook_path) is judged like any other file's.
 #
 #   main session (no agent_id)  unrestricted: the orchestrator, or a solo architect
 #   architect (a sub-agent)     only inside the territory that names its agent id, and inside
@@ -10,9 +11,10 @@
 #                               an existing contract (<base>.ts or <base>.tsx); a slow or perf
 #                               test (<base>.slow.test.ts, <base>.perf.test.ts) sits beside the
 #                               same contract
-#   implementor                 only existing files under packages/<pkg>/src/ (or src/, as above)
-#                               that carry an @stub marker, or a file it already holds; never
-#                               tests, never new files
+#   implementor                 only an existing .ts or .tsx file under packages/<pkg>/src/ (or
+#                               src/, as above) that carries an @stub marker, or one it already
+#                               holds; never a barrel (index.ts, index.tsx) or a types.ts,
+#                               whatever it carries, and never tests or new files
 #   test-writer, implementor    also inside exactly one territory, whenever any territory exists
 #   any file                    at most one sub-agent owner per phase (.claude/locks; an
 #                               architect releases its own locks before each phase,
@@ -24,10 +26,18 @@
 #   designer                    only inside contributions/in-progress/<id>/design/; never product
 #                               code, and nothing outside the repo. Any effort's design folder
 #                               passes: one effort is live at a time, and the guard isn't told
-#                               which
+#                               which. A session started with `claude --agent designer` (an
+#                               agent_type, no agent_id) is fenced the same way
 #
-# Explore and other sub-agents follow the normal permission flow. Territories, and the canonical repo-relative path (.. and symlinks
-# resolved), come from territory.cjs, which the git guard shares.
+# Explore and other sub-agents follow the normal permission flow. Territories, and the canonical
+# repo-relative path (.. and symlinks resolved), come from territory.cjs, which the git guard
+# shares.
+#
+# This guard sees Edit, Write and NotebookEdit only. Writes through a shell are the git guard's:
+# a designer's Bash runs only the render script, a test-writer's or implementor's only its
+# validation commands and readers, and nobody's PowerShell but the main session's. That can't
+# stop code the tests run (vitest runs test and implementation code, which can write any file),
+# and an architect's or Explore's Bash is fenced for git and gh only.
 #
 # Exit 2 blocks the write and hands the message to the agent as the reason.
 # Fails closed: if the input can't be parsed, the write is blocked.
@@ -40,11 +50,17 @@ norm() {
 }
 
 root=$(norm "${CLAUDE_PROJECT_DIR:-$PWD}")
-fields=$(node "$root/.claude/hooks/hook-input.cjs" agent_id agent_type tool_input.file_path 2>/dev/null) \
+fields=$(node "$root/.claude/hooks/hook-input.cjs" agent_id agent_type tool_name tool_input.file_path tool_input.notebook_path 2>/dev/null) \
   || { echo "guard-writes: could not parse hook input; write blocked" >&2; exit 2; }
-{ read -r agent_id; read -r agent_type; read -r path; } <<<"$fields"
+{ read -r agent_id; read -r agent_type; read -r tool; read -r file; read -r notebook; } <<<"$fields"
+path="${file:-$notebook}"
 
-[[ -z "$agent_id" || -z "$path" ]] && exit 0
+# The main session writes anywhere; a session started as the designer does not.
+[[ -z "$agent_id" && "$agent_type" != designer ]] && exit 0
+if [[ -z "$path" ]]; then
+  [[ "$tool" == NotebookEdit ]] && { echo "guard-writes: a NotebookEdit with no path the guard can read; write blocked" >&2; exit 2; }
+  exit 0
+fi
 if [[ "$agent_type" == git-manager ]]; then
   echo "guard-writes: the git manager edits no files (asked for $path). Content changes belong to the main session or an architect; report what you need." >&2
   exit 2
@@ -92,6 +108,14 @@ if [[ "$agent_type" == test-writer ]]; then
   [[ -f "$root/$base.ts" || -f "$root/$base.tsx" ]] || deny "no contract at $base.ts or $base.tsx for $rel. Tests go beside an existing contract; report CLARIFY if the brief points elsewhere."
 else
   (( is_test )) && deny "implementor does not edit tests (asked for $rel). A test that contradicts the contract is a BLOCKED report."
+  # By name, before the lock below: a held lock would skip the @stub check, and a barrel or
+  # types.ts can carry a @stub (a constructor's) and still be the architect's.
+  rule='An implementor edits only an existing `.ts` or `.tsx` file under `packages/<pkg>/src/` that carries an `@stub` marker, and never a barrel (`index.ts`, `index.tsx`) or a `types.ts`, whatever it carries: those are the architect'"'"'s.'
+  case "$rel" in
+    */index.ts|*/index.tsx|*/types.ts) deny "$rel is the architect's. $rule Report the change you need under Needs." ;;
+    *.ts|*.tsx) ;;
+    *) deny "$rel is not a .ts or .tsx file. $rule Report the change you need under Needs." ;;
+  esac
   [[ -f "$path" ]] || deny "implementor does not create files (asked for $rel). Report the function you need under Needs."
 fi
 

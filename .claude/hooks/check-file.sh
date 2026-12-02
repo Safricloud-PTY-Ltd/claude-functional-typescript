@@ -2,9 +2,12 @@
 # PostToolUse hook on Edit|Write. After a .ts file changes: typecheck the project, lint the
 # file, run its tests. Exit 2 hands the output back to the agent; the edit already happened.
 #
-#   typecheck   tsgo if installed (@typescript/native-preview), else tsc. Sub-agents see
-#               only the errors in the file they touched: an error elsewhere is a sibling
-#               mid-write, or the architect's problem at phase verification.
+#   typecheck   tsgo if installed (@typescript/native-preview), else tsc, with --pretty false
+#               so the output's shape doesn't depend on a terminal. Sub-agents see only the
+#               diagnostics that start with exactly the path they touched, each with its
+#               indented continuation lines (they carry the reason), plus errors that name no
+#               file (a broken tsconfig): an error in another file is a sibling mid-write, or
+#               the architect's problem at phase verification.
 #   eslint      the one file, warnings count as errors.
 #   vitest      the file's own colocated tests (<base>.test.ts(x), <base>.test-d.ts(x)). Not
 #               `related`: through barrels everything is related, and siblings' red stubs
@@ -60,8 +63,11 @@ section() { report+="== $1"$'\n'"$2"$'\n'; failed=1; }
 # 1. Typecheck
 tsc=tsc
 x tsgo --version >/dev/null 2>&1 && tsc=tsgo
-if ! out=$(x "$tsc" --noEmit 2>&1); then
-  [[ -n "$agent_id" ]] && out=$(grep -F -- "$rel" <<<"$out" || true)
+if ! out=$(x "$tsc" --noEmit --pretty false 2>&1); then
+  # A diagnostic is kept when its first line starts with exactly this path and then ( or :, so
+  # a.ts doesn't take a.tsx's, and its indented lines go with it. The path goes in through the
+  # environment: awk -v would read backslashes in it as escapes.
+  [[ -n "$agent_id" ]] && out=$(F="$rel" awk '/^[^ \t]/ { f = ENVIRON["F"]; r = substr($0, length(f) + 1, 1); keep = (index($0, f) == 1 && (r == "(" || r == ":")) || /^error TS/ } keep' <<<"$out")
   [[ -n "$out" ]] && section "typecheck ($tsc)" "$out"
 fi
 
