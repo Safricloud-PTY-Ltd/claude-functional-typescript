@@ -31,7 +31,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawnSync, execFileSync } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 // Per-role model, effort and speed from .claude/settings.json `env` (CLAUDE.md, Models).
@@ -154,18 +154,22 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
 //   resume  under the lock: record a dead turn, recover a lost thread id; then
 //           before-<n>.json, message-<n>.md, then meta.json {turns: n, pid: its own}
 //                                                                               -> turn n published
-//   run     (in start's or resume's process, after publishing) codex writes last-<n>.md; then
-//           events-<n>.jsonl and stderr-<n>.log; then under the lock: meta.json (thread id, the
-//           turn's file check), report-<n>.md and report.md, and exit-<n> last -> turn n done
+//   run     (in start's or resume's process, after publishing) spawns codex and saves its
+//           workerPid under the lock; codex writes last-<n>.md; then events-<n>.jsonl and
+//           stderr-<n>.log; then under the lock: meta.json (thread id, the turn's file check),
+//           report-<n>.md and report.md, and exit-<n> last                    -> turn n done
 //   wait    reads only, except where it records a death, under the lock, as resume does
 //
 // What a reader of turn n sees (wait's turnState):
 //   no meta.json, or meta.json on turn < n   pending: not published yet. Published within the
-//                                             grace (120 s, longer than a snapshot), or wait
-//                                             exits 5: its start or resume refused or crashed
+//                                             grace (120 s, counted from the run directory's
+//                                             mtime for turn 0, from turn n-1's end for turn n),
+//                                             or wait exits 5: its start or resume refused or
+//                                             crashed
 //   meta.json on n, exit-<n>                  done; the reports were written before exit-<n>
-//   meta.json on n, pid alive, no exit-<n>    running
-//   meta.json on n, pid gone, no exit-<n>     died: the turn's process stopped mid-turn
+//   meta.json on n, pid or workerPid alive    running
+//   meta.json on n, both gone, no exit-<n>    died: the turn's processes stopped mid-turn; once
+//                                             recorded in the audit, final whatever pids do
 //   meta.json on a turn > n                   over; its audit entry says whether it died
 //
 // A crash after any one write leaves a state the same step completes when run again: a resume
@@ -173,18 +177,39 @@ const codexArgv = (codexJs, meta, lastFile, mode) => [
 // reports rewritten on every later sighting. A crash inside the lock leaves the lock behind, and
 // the next wait or resume refuses with its path until it is deleted by hand.
 
-// Runs codex synchronously, then publishes the turn (see the state machine above).
+// Runs codex, then publishes the turn (see the state machine above). The worker's pid is saved as
+// soon as it exists: killing only this wrapper can leave Codex running (on Linux it keeps going,
+// reparented), and a turn counts as running while either process lives.
 function run(outdir, mode, codexJs) {
   const meta = JSON.parse(read(path.join(outdir, 'meta.json')));
   const n = mode === 'resume' ? meta.turns : 0;
   const prompt = mode === 'resume' ? read(path.join(outdir, `message-${n}.md`)) : read(path.join(outdir, 'prompt.md'));
   const last = path.join(outdir, `last-${n}.md`);
-  const r = spawnSync(process.execPath, codexArgv(codexJs, meta, last, mode), {
-    input: prompt, cwd: ROOT, maxBuffer: 1 << 28, encoding: 'utf8',
-  });
-  const stdout = r.stdout || '';
+  const child = spawn(process.execPath, codexArgv(codexJs, meta, last, mode), { cwd: ROOT });
+  withLock(outdir, () => saveMeta(outdir, { ...JSON.parse(read(path.join(outdir, 'meta.json'))), workerPid: child.pid }));
+  const out = [];
+  const err = [];
+  let failure = '';
+  let finished = false;
+  child.stdout.on('data', (d) => out.push(d));
+  child.stderr.on('data', (d) => err.push(d));
+  child.stdin.on('error', () => { /* the worker stopped reading; its exit says why */ });
+  child.stdin.end(prompt);
+  const finish = (status) => {
+    if (finished) return;
+    finished = true;
+    publishTurn(outdir, n, status, Buffer.concat(out).toString('utf8'), Buffer.concat(err).toString('utf8') + failure);
+  };
+  child.on('error', (e) => { failure = `\n${e}`; finish(null); });
+  child.on('close', (status) => finish(status));
+}
+
+// The end of a turn whose worker exited: events and stderr, then under the lock meta.json, both
+// reports, and exit-<n> last.
+function publishTurn(outdir, n, status, stdout, stderr) {
   writeAtomic(path.join(outdir, `events-${n}.jsonl`), stdout);
-  writeAtomic(path.join(outdir, `stderr-${n}.log`), (r.stderr || '') + (r.error ? `\n${r.error}` : ''));
+  writeAtomic(path.join(outdir, `stderr-${n}.log`), stderr);
+  const r = { status };
   withLock(outdir, () => {
     const current = JSON.parse(read(path.join(outdir, 'meta.json')));
     const done = {
@@ -442,11 +467,15 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { retu
 
 // The run's state on disk. The pid is read before the exit file: run() writes exit-<n> before its
 // process ends, so a gone pid with no exit file is a turn that died.
+// The turn is running while its wrapper (pid) or its Codex worker (workerPid) lives; it died only
+// when both are gone. A death already recorded for the current turn is final: a reused pid must
+// not bring it back to life.
 function runState(outdir) {
   const meta = JSON.parse(read(path.join(outdir, 'meta.json')));
-  const gone = Boolean(meta.pid) && !alive(meta.pid);
+  const living = [meta.pid, meta.workerPid].some((p) => Boolean(p) && alive(p));
   const done = fs.existsSync(path.join(outdir, `exit-${meta.turns}`));
-  return { meta, done, died: gone && !done };
+  const recorded = (meta.audit || []).some((t) => t.turn === meta.turns && t.died);
+  return { meta, done, died: !done && (recorded || (Boolean(meta.pid) && !living)) };
 }
 
 // Recovery: wait and resume both meet a turn that died. Each step below writes its result before
@@ -484,7 +513,7 @@ function recordDeath(outdir, meta) {
 
 // The next turn's meta: the turn count moved, the wrapper starting it as its pid from the first
 // write (wait would otherwise take the previous, dead pid for this turn's), and any grant merged.
-const nextTurn = (meta, added, hasStubFn, pid) => mergeGrant({ ...meta, turns: meta.turns + 1, pid }, added, hasStubFn);
+const nextTurn = (meta, added, hasStubFn, pid) => mergeGrant({ ...meta, turns: meta.turns + 1, pid, workerPid: undefined }, added, hasStubFn);
 
 // Where turn `want` stands (the current turn when `want` is undefined): `pending` when it hasn't
 // been published yet (no meta.json, as at the very start, or meta.json still on an earlier turn,
@@ -511,15 +540,28 @@ function reportFor(outdir, n) {
 // snapshot and handoff. The environment variable exists for the tests.
 const publishGraceMs = () => 1000 * Number(process.env.CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS || 120);
 
-// Exit codes: 0 the turn is done (its report printed); 3 still running, or not published yet and
-// still within the grace; 4 it died (its kept file check printed); 5 not published within the
-// grace; 6 it ended but no report for it exists.
+// When an unpublished turn n's grace runs out, from what is on disk, so a series of short waits
+// reaches it as one long one would. Turn 0: the claimed run directory's mtime (the waiter's own
+// start if not even that exists: its start refused before claiming). Turn n: when turn n-1 ended
+// (its exit file, or the report a recorded death wrote); while turn n-1 hasn't ended, no grace.
+function graceEnd(outdir, n, started) {
+  const mtime = (p) => { try { return fs.statSync(p).mtimeMs; } catch { return undefined; } };
+  if (n === 0) return (mtime(outdir) ?? started) + publishGraceMs();
+  const ended = [mtime(path.join(outdir, `exit-${n - 1}`)), mtime(path.join(outdir, `report-${n - 1}.md`))].filter((t) => t !== undefined);
+  return ended.length ? Math.max(...ended) + publishGraceMs() : Infinity;
+}
+
+// Exit codes: 0 the turn is done (its report printed); 2 refused (a run from the wrapper before
+// this version, a lock left by a process that died, to be deleted by hand, or a lock held for a
+// minute by another driver); 3 still running, or not published yet and within the grace; 4 it
+// died (its kept file check printed); 5 not published within the grace; 6 it ended but no report
+// for it exists.
 function wait(outdir, seconds, want) {
   const started = Date.now();
   const deadline = started + seconds * 1000;
-  const grace = started + publishGraceMs();
+  const late = (state) => state.status === 'pending' && Date.now() >= graceEnd(outdir, state.n, started);
   let state = turnState(outdir, want);
-  while (Date.now() < deadline && (state.status === 'running' || (state.status === 'pending' && Date.now() < grace))) {
+  while (Date.now() < deadline && (state.status === 'running' || (state.status === 'pending' && !late(state)))) {
     sleep(1000);
     state = turnState(outdir, want);
   }
@@ -536,11 +578,11 @@ function wait(outdir, seconds, want) {
   const id = meta?.briefId || path.basename(path.resolve(outdir, '..'));
   if (state.status === 'pending') {
     const where = meta ? `the run is still at turn ${meta.turns}` : 'there is no meta.json yet';
-    const late = Date.now() >= grace;
-    process.stdout.write(late
+    const over = late(state);
+    process.stdout.write(over
       ? `${id}: turn ${n} was not published within ${publishGraceMs() / 1000} s (${where}): its start or resume refused or crashed before publishing it, or none was run. Read that Bash task's output.\n`
       : `${id}: turn ${n} hasn't started yet (${where}); call wait again\n`);
-    process.exit(late ? 5 : 3);
+    process.exit(over ? 5 : 3);
   }
   if (state.status === 'running') { process.stdout.write(`${id}: still running (turn ${n})\n`); process.exit(3); }
   const text = reportFor(outdir, n);
@@ -588,7 +630,7 @@ if (cmd === '--required') {
   // before any file of the first is touched (one start per run directory).
   fs.mkdirSync(path.dirname(path.resolve(outdir)), { recursive: true });
   try { fs.mkdirSync(outdir); } catch (e) {
-    if (e.code === 'EEXIST') die(`${outdir} already exists: this brief was already started (one start per run directory). Use a fresh directory, or resume this one`);
+    if (e.code === 'EEXIST') die(`${outdir} already exists (one start per run directory). If it holds a meta.json, the brief was started: wait on it or resume it. If not, a start was stopped before publishing it: use a fresh directory`);
     throw e;
   }
   const briefId = (brief.match(/Brief\s+([TI]-[\w.-]+)/) || [])[1] || path.basename(outdir);
@@ -604,7 +646,7 @@ if (cmd === '--required') {
 } else if (cmd === 'resume') {
   const [outdir, messageFile, addedFile] = a;
   if (!outdir || !messageFile) die('usage: resume <outdir> <message.md> [added.txt]');
-  if (!fs.existsSync(path.join(outdir, 'meta.json'))) die(`${outdir} holds no brief (no meta.json); start one`);
+  if (!fs.existsSync(path.join(outdir, 'meta.json'))) die(`${outdir} holds no meta.json. If the directory exists, its start was stopped before publishing the brief: start a fresh directory. If not, no brief was started there`);
   refuseOldRun(JSON.parse(read(path.join(outdir, 'meta.json'))));
   const message = read(messageFile);
   const added = addedFile ? parseList(read(addedFile)) : [];

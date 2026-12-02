@@ -45,7 +45,11 @@ still holds; only the way a brief is dispatched changes.
   instead of reporting the previous one. Run the `wait with:` command that `start` and `resume`
   print exactly as printed: it is quoted for Bash with forward slashes. Its exit codes:
   - 0: the turn is done; its report follows.
-  - 3: still running, or not published yet; call `wait` again.
+  - 2: refused, with the reason: a run from the wrapper before this version (start a fresh
+    brief), a lock left by a process that died (delete it by hand once no `wait` or `resume` is
+    running on the brief), or a lock held for a minute by another driver (only one may run).
+  - 3: still running (the wrapper or its Codex worker is alive), or not published yet; call
+    `wait` again. The publish grace below is counted from disk, so repeated short waits reach it.
   - 4: the run's process died (its Bash task was killed) with no result. `wait` returns as soon
     as it sees the pid gone. It takes the dead turn's file check against that turn's baseline,
     keeps it in `meta.json` marked as died, writes it to `report.md` and `report-<n>.md`, and

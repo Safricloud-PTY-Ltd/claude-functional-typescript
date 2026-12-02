@@ -302,6 +302,7 @@ const FAKE_CODEX = [
   "const argv = process.argv.slice(2);",
   "fs.writeFileSync(process.env.FAKE_ARGV, JSON.stringify(argv));",
   "fs.writeFileSync(process.env.FAKE_STDIN, fs.readFileSync(0, 'utf8'));",
+  "if (process.env.FAKE_DELAY_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_DELAY_MS));",
   "fs.writeFileSync(argv[argv.indexOf('-o') + 1], 'I-billing-2.1: done');",
   "process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 't1' }) + '\\n');",
 ].join('\n');
@@ -610,17 +611,70 @@ test("a lock left by a process that died is refused with its path, never taken o
   assert.deepEqual(contents(run), before);
 });
 
-test('a second start on the same run directory is refused before it touches anything of the first', (t) => {
+test('start claims its run directory: one that already exists, even without a meta.json, is refused untouched', (t) => {
   const { dir, file, env } = fakeRun(t);
   const out = path.join(dir, 'claimed');
-  const brief = file('brief.md', 'Brief I-billing-2.1');
-  const allowed = file('allowed.txt', A);
-  assert.equal(cli(['start', 'implementor', 'billing', brief, allowed, out], env).status, 0);
-  const before = contents(out);
-  const again = cli(['start', 'implementor', 'billing', brief, allowed, out], env);
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, 'sentinel'), 'left by a start stopped before its meta.json');
+  const again = cli(['start', 'implementor', 'billing', file('brief.md', 'Brief I-billing-2.1'), file('allowed.txt', A), out], env);
   assert.equal(again.status, 2, again.stdout);
-  assert.match(again.stderr, /already exists: this brief was already started/);
-  assert.deepEqual(contents(out), before);
+  assert.match(again.stderr, /already exists \(one start per run directory\)\. If it holds a meta\.json, the brief was started: wait on it or resume it\. If not, a start was stopped before publishing it: use a fresh directory/);
+  assert.deepEqual(contents(out), { sentinel: 'left by a start stopped before its meta.json' });
+  assert.equal(fs.existsSync(env.FAKE_ARGV), false);
+});
+
+test('a resume on a directory with no meta.json says both ways it can have got there', (t) => {
+  const { run, file, env } = fakeRun(t);
+  const r = cli(['resume', run, file('answer.md', 'go on')], env);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /holds no meta\.json\. If the directory exists, its start was stopped before publishing the brief: start a fresh directory\. If not, no brief was started there/);
+});
+
+test('a death recorded for the current turn is final, even when its pid is alive again (reused)', (t) => {
+  const line = `- CHECK   modified ${HELPER} — recorded when the turn died`;
+  const audit = [{ turn: 0, lines: [] }, { turn: 1, lines: [line], died: true }];
+  const { run, file, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', turns: 1, pid: process.pid, audit });
+  fs.rmSync(path.join(run, 'exit-1'));
+  fs.writeFileSync(path.join(run, 'before-1.json'), '{}');
+  const w = cli(['wait', run, '5', '1'], env);
+  assert.equal(w.status, 4, w.stdout);
+  assert.ok(w.stdout.includes(line), w.stdout);
+  const r = cli(['resume', run, file('answer.md', 'go on')], env);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('the publish grace is counted from disk, so short waits cross it as one long one would', async (t) => {
+  const { run, env } = fakeRun(t, { ...IMPLEMENTOR, briefId: 'I-billing-2.1', model: 'gpt-6.2-astra', effort: 'medium', tier: '', threadId: 't1', audit: [{ turn: 0, lines: [] }] });
+  const grace = { CODEX_SUBAGENT_PUBLISH_GRACE_SECONDS: '2' };
+  const first = cli(['wait', run, '1', '1'], { ...env, ...grace });
+  assert.equal(first.status, 3, first.stdout);
+  await sleepMs(2500);
+  const second = cli(['wait', run, '1', '1'], { ...env, ...grace });
+  assert.equal(second.status, 5, second.stdout);
+});
+
+test("a turn whose wrapper alone was killed runs on while its Codex worker lives, and dies only when both are gone", { skip: process.platform !== 'linux' && 'Linux only: on Windows the worker dies with its killed wrapper (measured)' }, async (t) => {
+  const { dir, file, env } = fakeRun(t);
+  const out = path.join(dir, 'survivor');
+  const { spawn } = require('node:child_process');
+  const wrapper = spawn(process.execPath, [SCRIPT, 'start', 'implementor', 'billing', file('brief.md', 'Brief I-billing-2.1'), file('allowed.txt', A), out],
+    { env: cliEnv({ ...env, FAKE_DELAY_MS: '5000' }), stdio: 'ignore' });
+  const metaOf = () => { try { return JSON.parse(readRun(out, 'meta.json')); } catch { return {}; } };
+  for (let i = 0; i < 150 && !metaOf().workerPid; i += 1) await sleepMs(100);
+  const { workerPid } = metaOf();
+  assert.ok(workerPid, 'the wrapper never saved its worker\'s pid');
+  const exited = new Promise((resolve) => wrapper.on('exit', resolve));
+  wrapper.kill('SIGKILL');
+  await exited;
+  const meanwhile = cli(['wait', out, '1', '0'], env);
+  assert.equal(meanwhile.status, 3, meanwhile.stdout);
+  assert.match(meanwhile.stdout, /still running/);
+  assert.equal(metaOf().audit.some((x) => x.died), false);
+  const gone = () => { try { process.kill(workerPid, 0); return false; } catch { return true; } };
+  for (let i = 0; i < 150 && !gone(); i += 1) await sleepMs(100);
+  assert.ok(gone(), 'the worker never finished');
+  const after = cli(['wait', out, '30', '0'], env);
+  assert.equal(after.status, 4, after.stdout);
 });
 
 test('wait prints only the turn\'s own report: a finished turn with none exits 6, never another turn\'s', (t) => {
