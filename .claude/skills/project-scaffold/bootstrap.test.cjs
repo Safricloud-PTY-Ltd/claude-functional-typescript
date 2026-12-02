@@ -208,6 +208,19 @@ test('copyAssets writes nothing when a path is in the way, with or without overw
   }
 });
 
+test('copyAssets reports each blocked path once and still checks every other destination', (t) => {
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'packages'), 'a file, not a directory');
+  fs.mkdirSync(path.join(dir, 'package.json'));
+  fs.writeFileSync(path.join(dir, 'tsconfig.json'), 'original');
+  const result = bootstrap.copyAssets(dir, 'demo', true);
+  assert.deepEqual(result.problems.toSorted(), [
+    `${path.join(dir, 'package.json')} exists and is not a regular file`,
+    `${path.join(dir, 'packages')} is not a directory`,
+  ]);
+  assert.equal(fs.readFileSync(path.join(dir, 'tsconfig.json'), 'utf8'), 'original');
+});
+
 test('copyAssets refuses a destination that is a directory, even with overwrite', (t) => {
   const dir = tempDir(t);
   fs.mkdirSync(path.join(dir, 'package.json'));
@@ -251,6 +264,28 @@ test('gitState refuses a bare repository, a failing git and a missing git', (t) 
   assert.match(bootstrap.gitState(repo, badConfig).error, /bad boolean config value/);
   const noGit = { ...process.env, PATH: path.dirname(process.execPath), Path: path.dirname(process.execPath) };
   assert.match(bootstrap.gitState(dir, noGit).error, /git didn't run/);
+  // A GIT_DIR that names nothing is a broken setup, not "outside a repository".
+  const missingGitDir = { ...process.env, GIT_DIR: path.join(dir, 'no-such-git-dir') };
+  assert.match(bootstrap.gitState(dir, missingGitDir).error, /not a git repository: /);
+});
+
+test('the script takes a target that links to a directory and refuses one below a file', (t) => {
+  const dir = tempDir(t);
+  const script = path.join(__dirname, 'bootstrap.cjs');
+  const go = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+  const real = path.join(dir, 'real');
+  fs.mkdirSync(real);
+  const link = path.join(dir, 'link');
+  fs.symlinkSync(real, link, 'junction');
+  assert.equal(go('--name', 'demo', '--target', link, '--no-install').status, 0);
+  assert.ok(fs.existsSync(path.join(real, 'packages', 'shared', 'src', 'index.ts')));
+  fs.writeFileSync(path.join(dir, 'file'), 'a file');
+  const below = go('--name', 'demo', '--target', path.join(dir, 'file', 'sub'), '--no-install');
+  assert.equal(below.status, 1);
+  assert.match(below.stderr, /^bootstrap: .* is not a directory and can't be made one\n$/);
+  const onFile = go('--name', 'demo', '--target', path.join(dir, 'file'), '--no-install');
+  assert.equal(onFile.status, 1);
+  assert.match(onFile.stderr, /^bootstrap: .* is not a directory and can't be made one\n$/);
 });
 
 test('the script copies only with --no-install, and exits 1 on a clash or a usage error', (t) => {

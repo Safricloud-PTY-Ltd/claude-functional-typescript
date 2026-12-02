@@ -110,29 +110,61 @@ function installCommands(toolchain, name, lefthook) {
   return [['pnpm', ['add', '-Dw', ...dev]], ...packages, ...hooks];
 }
 
-/** What is at a path, without following a symlink: 'none', 'dir', 'file' or 'other'. */
-function kindAt(at) {
-  const stat = fs.lstatSync(at, { throwIfNoEntry: false });
-  if (stat === undefined) return 'none';
-  if (stat.isDirectory()) return 'dir';
-  return stat.isFile() ? 'file' : 'other';
+/**
+ * What is at a path: 'none', 'dir', 'file' or 'other' (a symlink, a device, anything a stat
+ * error other than ENOENT says can't be written through). Never throws. Below a regular file
+ * POSIX answers ENOTDIR where Windows answers ENOENT, so callers stop at the first ancestor
+ * that isn't a directory rather than stat past it. `follow` stats through symlinks.
+ */
+function kindAt(at, follow = false) {
+  try {
+    const stat = follow ? fs.statSync(at) : fs.lstatSync(at);
+    if (stat.isDirectory()) return 'dir';
+    return stat.isFile() ? 'file' : 'other';
+  } catch (error) {
+    return error.code === 'ENOENT' ? 'none' : 'other';
+  }
+}
+
+/**
+ * Whether the target is a directory, followed through links (a symlink or junction to one is
+ * fine), making it when nothing is there. False when something else is there or when it can't
+ * be made (below a regular file, say, which Windows reports as ENOENT and POSIX as ENOTDIR).
+ */
+function ensureDirectory(target) {
+  const kind = kindAt(target, true);
+  if (kind !== 'none') return kind === 'dir';
+  try {
+    fs.mkdirSync(target, { recursive: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
  * Checks every destination before anything is written. A problem is something no write can
  * fix: a directory the copy needs that exists as a file or a symlink, or a destination that
- * exists as anything but a regular file. A clash is a regular file already there.
+ * exists as anything but a regular file. Each is reported once, and every other destination
+ * is still checked. A clash is a regular file already there.
  */
 function preflight(target, files) {
   const problems = new Set();
   const clashes = [];
   for (const [, to] of files) {
     const parts = path.relative(target, to).split(path.sep);
+    let blocked = false;
     for (let i = 1; i < parts.length; i += 1) {
       const dir = path.join(target, ...parts.slice(0, i));
       const kind = kindAt(dir);
-      if (kind !== 'none' && kind !== 'dir') problems.add(`${dir} is not a directory`);
+      if (kind === 'dir') continue;
+      if (kind !== 'none') {
+        problems.add(`${dir} is not a directory`);
+        blocked = true;
+      }
+      break;
     }
+    if (blocked) continue;
     const kind = kindAt(to);
     if (kind === 'file') clashes.push(to);
     else if (kind !== 'none') problems.add(`${to} exists and is not a regular file`);
@@ -221,8 +253,10 @@ function gitState(target, env = process.env) {
   const stderr = (result.stderr ?? '').trim();
   if (bare === 'true') return { error: `${target} is a bare repository; use a directory with a work tree` };
   if (result.status !== 0) {
-    if (bare === undefined || bare === '') {
-      if (stderr.startsWith('fatal: not a git repository')) return { init: true };
+    // Only the discovery diagnostic, plain or stopped at a mount point. "fatal: not a git
+    // repository: '<path>'" is a GIT_DIR that names nothing, a broken setup to report.
+    if ((bare === undefined || bare === '') && stderr.startsWith('fatal: not a git repository (or any ')) {
+      return { init: true };
     }
     return { error: `git rev-parse failed in ${target}: ${stderr || `exit ${result.status}`}` };
   }
@@ -237,11 +271,10 @@ function main(argv) {
     return 1;
   }
   const target = path.resolve(options.target);
-  if (!['none', 'dir'].includes(kindAt(target))) {
-    process.stderr.write(`bootstrap: ${target} exists and is not a directory\n`);
+  if (!ensureDirectory(target)) {
+    process.stderr.write(`bootstrap: ${target} is not a directory and can't be made one\n`);
     return 1;
   }
-  fs.mkdirSync(target, { recursive: true });
   const git = options.install ? gitState(target) : { init: false };
   if (git.error !== undefined) {
     process.stderr.write(`bootstrap: ${git.error}\n`);
