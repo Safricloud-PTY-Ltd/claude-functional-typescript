@@ -2,17 +2,22 @@
 // local-only, settings.json parsing with every hook it names present, the executable bit kept
 // (off Windows), and the installed write guard denying and allowing as it should.
 //   node .github/scripts/verify-install.mjs <target>
-// Run from the checkout the payload came from. Exits 1 with every failure listed.
+// Run from the checkout the payload came from. Exits 1 with every failure listed. Reads the
+// target and writes nothing in it. Tested by verify-install.test.mjs beside it.
 import { spawnSync } from 'node:child_process';
 import {
+  chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import { PAYLOAD, isExecutableMode, trackedFiles } from './payload.mjs';
 
@@ -105,36 +110,52 @@ const runGuard = (hook, target, agentType, file) =>
   }).status;
 
 /**
+ * Copies the installed hooks into a new temporary project, each file keeping the installed
+ * file's mode, with one probe contract beside them.
+ *
+ * @param target - The installed project. Read, never written.
+ * @returns The temporary project's root, which the caller removes.
+ */
+const makeProbeProject = (target) => {
+  const project = mkdtempSync(join(tmpdir(), 'verify-install-probe-'));
+  const from = join(target, '.claude', 'hooks');
+  const to = join(project, '.claude', 'hooks');
+  cpSync(from, to, { recursive: true });
+  readdirSync(from).forEach((name) => chmodSync(join(to, name), statSync(join(from, name)).mode));
+  const orders = join(project, 'packages', 'app', 'src', 'orders');
+  mkdirSync(orders, { recursive: true });
+  writeFileSync(join(orders, 'lineTotal.ts'), 'export {};\n');
+  return project;
+};
+
+/**
  * Checks that the installed guard refuses a test-writer outside src/ (exit 2) and lets it write
  * a test beside a contract (exit 0), through `bash <hook>` as settings.json starts it and, off
  * Windows, by running the hook itself, which needs the executable bit and the shebang.
  *
  * @returns One line per wrong answer.
- * @remarks Writes a probe contract into the target and removes it again, with the locks the
- * guard takes when it allows a write. Run it after the tree is compared, so a lock that the
- * installer shipped is still caught.
+ * @remarks Runs the installed hooks from a temporary copy of them, so the target is never
+ * written: pointed at a real project, it leaves that project's packages/ and locks alone.
  */
 const probeGuard = (target) => {
-  const hook = join(target, '.claude', 'hooks', 'guard-writes.sh');
-  const orders = join(target, 'packages', 'app', 'src', 'orders');
-  mkdirSync(orders, { recursive: true });
-  writeFileSync(join(orders, 'lineTotal.ts'), 'export {};\n');
+  const project = makeProbeProject(target);
+  const hook = join(project, '.claude', 'hooks', 'guard-writes.sh');
+  const orders = join(project, 'packages', 'app', 'src', 'orders');
   const starts = process.platform === 'win32' ? [['bash', hook]] : [['bash', hook], [hook]];
   const cases = [
-    ['a test-writer writing README.md', join(target, 'README.md'), 2],
+    ['a test-writer writing README.md', join(project, 'README.md'), 2],
     ['a test-writer writing a test beside its contract', join(orders, 'lineTotal.test.ts'), 0],
   ];
   const failures = starts.flatMap((start) =>
     cases
-      .map(([what, file, want]) => [what, want, runGuard(start, target, 'test-writer', file)])
+      .map(([what, file, want]) => [what, want, runGuard(start, project, 'test-writer', file)])
       .filter(([, want, got]) => got !== want)
       .map(
         ([what, want, got]) =>
           `${start.length > 1 ? 'bash guard-writes.sh' : 'guard-writes.sh run directly'}: ${what} exited ${got}, want ${want}`,
       ),
   );
-  rmSync(join(target, 'packages'), { recursive: true, force: true });
-  rmSync(join(target, '.claude', 'locks'), { recursive: true, force: true });
+  rmSync(project, { recursive: true, force: true });
   return failures;
 };
 
@@ -145,9 +166,11 @@ if (target === undefined || !existsSync(join(target, '.claude'))) {
   process.exit(1);
 }
 const tracked = trackedFiles(root, PAYLOAD);
-// In this order: probeGuard leaves the tree as it found it only after compareTree has read it.
-const treeFailures = compareTree(root, target, tracked);
-const failures = [...treeFailures, ...checkSettings(target), ...probeGuard(target)];
+const failures = [
+  ...compareTree(root, target, tracked),
+  ...checkSettings(target),
+  ...probeGuard(target),
+];
 console.log(`verify-install: ${target}, ${tracked.size} payload files expected`);
 if (process.platform === 'win32') console.log('  executable bits not checked: Windows has none');
 failures.forEach((line) => console.error(`  ${line}`));

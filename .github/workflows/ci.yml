@@ -113,12 +113,19 @@ jobs:
         run: |
           node bin/cli.mjs "$RUNNER_TEMP/local"
           node .github/scripts/verify-install.mjs "$RUNNER_TEMP/local"
-      - name: Install again (keeps every file), with --force (rewrites them), over itself (refused)
+      # A user's edit to an installed file: a plain re-install must keep it, --force must undo it
+      # (verify-install's byte comparison is the proof).
+      - name: Install again (keeps an edit), with --force (restores it), over itself (refused)
         run: |
+          edited="$RUNNER_TEMP/local/CLAUDE.md"
+          printf 'edited by the project\n' >> "$edited"
           again=$(node bin/cli.mjs "$RUNNER_TEMP/local")
           echo "$again"
           grep -q 'wrote 0 file(s)' <<<"$again"
           grep -q 'kept [1-9][0-9]* existing file(s)' <<<"$again"
+          if ! tail -n 1 "$edited" | grep -qx 'edited by the project'; then
+            echo '::error::a plain re-install overwrote an edited file'; exit 1
+          fi
           forced=$(node bin/cli.mjs "$RUNNER_TEMP/local" --force)
           echo "$forced"
           grep -q 'wrote [1-9][0-9]* file(s)' <<<"$forced"

@@ -118,7 +118,10 @@ jobs:
           ensure() { grep -qxF "$1" <<<"$labels" || gh label create "$1" --color "$2" --description "$3"; }
           ensure ci 0E8A16 'Continuous integration'
           ensure blocked-on-dev-owner B60205 'Waits on a code, hosting or architecture decision'
-          open=$(gh issue list --state open --label ci --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          # By exact title, from the list itself: a search would match the phrase inside other
+          # titles, and its index can lag behind an issue opened last week.
+          open=$(gh issue list --state open --label ci --limit 500 --json number,title \
+            --jq '[.[] | select(.title == env.TITLE)][0].number // empty')
           if [ -n "$open" ]; then
             gh issue comment "$open" --body "Failed again: $RUN"
           else

@@ -6,7 +6,14 @@
 // the suites spawn `bash`.
 import { execFileSync, spawnSync } from 'node:child_process';
 
-const PATTERNS = ['.claude/*.test.cjs', '.claude/*.test.mjs', 'bin/*.test.cjs', 'bin/*.test.mjs'];
+const PATTERNS = [
+  '.claude/*.test.cjs',
+  '.claude/*.test.mjs',
+  'bin/*.test.cjs',
+  'bin/*.test.mjs',
+  '.github/*.test.cjs',
+  '.github/*.test.mjs',
+];
 
 const files = execFileSync('git', ['ls-files', '-z', '--', ...PATTERNS], { encoding: 'utf8' })
   .split('\0')
