@@ -221,6 +221,22 @@ test('copyAssets reports each blocked path once and still checks every other des
   assert.equal(fs.readFileSync(path.join(dir, 'tsconfig.json'), 'utf8'), 'original');
 });
 
+test('copyAssets with overwrite replaces a hard-linked destination without touching its other name', (t) => {
+  const outside = tempDir(t);
+  const dir = tempDir(t);
+  const backup = path.join(outside, 'package.json.backup');
+  const original = '{ "name": "mine", "keep": "these bytes" }\n';
+  fs.writeFileSync(backup, original);
+  fs.linkSync(backup, path.join(dir, 'package.json'));
+  assert.equal(fs.statSync(backup).nlink, 2);
+  const result = bootstrap.copyAssets(dir, 'demo', true);
+  assert.equal(result.written, bootstrap.listAssets().length);
+  assert.equal(fs.readFileSync(backup, 'utf8'), original);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).name, 'demo');
+  assert.equal(fs.statSync(backup).nlink, 1);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), []);
+});
+
 test('copyAssets refuses a destination that is a directory, even with overwrite', (t) => {
   const dir = tempDir(t);
   fs.mkdirSync(path.join(dir, 'package.json'));

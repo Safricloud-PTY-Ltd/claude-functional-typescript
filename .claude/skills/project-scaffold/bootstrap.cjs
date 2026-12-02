@@ -22,6 +22,7 @@
 // Exits 0 when every step succeeded, 1 on a usage error, a clash or a failed check, and with a
 // failing step's own status otherwise. Tested by bootstrap.test.cjs beside it.
 'use strict';
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -173,6 +174,23 @@ function preflight(target, files) {
 }
 
 /**
+ * Writes a file by creating a fresh sibling and renaming it over the destination, never by
+ * writing into the destination. Writing into it would change every other name of the same
+ * file: a hard link to a backup outside the target, say. The rename replaces the directory
+ * entry, so another name keeps its bytes. `wx` refuses to reuse a temp name that exists.
+ */
+function writeReplacing(to, text) {
+  const temp = path.join(path.dirname(to), `.${path.basename(to)}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  fs.writeFileSync(temp, text, { flag: 'wx' });
+  try {
+    fs.renameSync(temp, to);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/**
  * Copies the assets into target, renamed and named. Writes nothing when the preflight finds a
  * problem, or when a destination exists and overwrite is false; returns what it found instead.
  */
@@ -183,7 +201,7 @@ function copyAssets(target, name, overwrite) {
   if (clashes.length > 0 && !overwrite) return { problems: [], clashes };
   for (const [rel, to] of files) {
     fs.mkdirSync(path.dirname(to), { recursive: true });
-    fs.writeFileSync(to, withName(fs.readFileSync(path.join(ASSETS, ...rel.split('/')), 'utf8'), name));
+    writeReplacing(to, withName(fs.readFileSync(path.join(ASSETS, ...rel.split('/')), 'utf8'), name));
   }
   return { problems: [], clashes: [], written: files.length };
 }
@@ -303,7 +321,7 @@ function main(argv) {
   if (pnpm === undefined) return 0;
 
   const manifest = path.join(target, 'package.json');
-  fs.writeFileSync(manifest, withPackageManager(fs.readFileSync(manifest, 'utf8'), pnpm.version));
+  writeReplacing(manifest, withPackageManager(fs.readFileSync(manifest, 'utf8'), pnpm.version));
   // no-stubs (git grep) and lefthook both need a repository.
   if (git.init) {
     const status = run('git', ['init'], target);

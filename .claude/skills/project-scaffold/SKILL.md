@@ -61,7 +61,9 @@ package versions (see "Versions" below); copy them as they are, then adjust with
    10.16). The destinations: a file where a directory must go, or anything but a regular file
    where a file must go, stops the run whatever the flags. A regular file already there is a
    clash: every clash is listed and nothing written, and `--overwrite` replaces them (a
-   repository created with GitHub's `.gitignore`, or a rerun after a failed install).
+   repository created with GitHub's `.gitignore`, or a rerun after a failed install). Every
+   file is written to a fresh temp file and renamed into place, so another name for the same
+   file (a hard link to a backup outside the target) keeps its bytes.
 
    `--target <dir>` builds elsewhere and `--no-lefthook` leaves lefthook out. `--no-install`
    only copies: it skips the git and pnpm checks, `git init` and every install, and leaves
@@ -411,7 +413,9 @@ zod 4.6.7.
 - The unchanged assets reproduced claude-functional-typescript#43: `pnpm check` exited 1 at
   knip ("Unused subpaths (2)").
 - The changed starter tree, with `packages/shared/src/` ported from genesys-userconfig-editor#2
-  at `5cea9eb` (every file's git blob SHA matched): `pnpm check` exit 0 (7 test files, 105
+  at `5cea9eb` (every file's git blob SHA matched, with one intended exception: `index.test.ts`
+  is `9c9811a` here against `87fdeb7` downstream, because this repo adds one assertion that
+  `NotImplemented` is frozen; without that line it hashes to `87fdeb7`): `pnpm check` exit 0 (7 test files, 105
   tests, both dependency-cruiser passes over 29 modules); `pnpm test:slow` 2 tests in 2 s;
   `pnpm coverage` 107 tests, 100%; `boundMessage.perf.test.ts` run by file, 2 pass;
   `pnpm mutation` 100 (83 mutants, none in `test-support/`). With
